@@ -1,0 +1,29 @@
+{
+  "name": "@blaze/desktop",
+  "version": "0.1.0",
+  "description": "Blaze",
+  "homepage": "https://github.com/Anudip-P/blaze",
+  "author": {
+    "name": "Anudip",
+    "email": "anudippaudel2005@gmail.com"
+  },
+  "type": "module",
+  "main": "./dist/main.js",
+  "scripts": {
+    "dev": "bun run build && electron .",
+    "build": "bun build src/main.ts --outdir dist --target node --external electron && bun build src/preload.ts --outfile dist/preload.cjs --target node --external electron --format cjs",
+    "prepare:core": "bun scripts/prepare-core.ts",
+    "organize:release": "bun scripts/organize-release.ts",
+    "pack": "bun run prepare:core && electron-builder --config electron-builder.yml && bun run organize:release",
+    "pack:win": "bun run prepare:core && electron-builder --config electron-builder.yml --win && bun run organize:release",
+    "pack:mac": "bun run prepare:core && electron-builder --config electron-builder.yml --mac && bun run organize:release",
+    "pack:linux": "bun run prepare:core && electron-builder --config electron-builder.yml --linux && bun run organize:release",
+    "pack:all": "bun run prepare:core && electron-builder --config electron-builder.yml -mwl && bun run organize:release",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

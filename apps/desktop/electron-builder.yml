@@ -1,0 +1,66 @@
+appId: dev.blaze.editor
+productName: Blaze
+executableName: Blaze
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+extraResources:
+  - from: resources/core
+    to: core
+  - from: ../../packages/ui/out
+    to: ui
+icon: build/icon.png
+fileAssociations:
+  - ext: canvas
+    name: Blaze Canvas
+    description: Blaze Canvas File
+    role: Editor
+  - ext: kanban
+    name: Blaze Kanban
+    description: Blaze Kanban Board
+    role: Editor
+  - ext: erd
+    name: Blaze ERD
+    description: Blaze Entity Relationship Diagram
+    role: Editor
+  - ext: document
+    name: Blaze Document
+    description: Blaze Document File
+    role: Editor
+  - ext: blazerunner
+    name: Blaze Runner
+    description: Blaze Runner Script
+    role: Editor
+  - ext: api
+    name: Blaze API
+    description: Blaze API Collection
+    role: Editor
+win:
+  target:
+    - nsis
+    - portable
+    - zip
+  icon: build/icon.ico
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+mac:
+  target:
+    - dmg
+    - zip
+  category: public.app-category.developer-tools
+  icon: build/icon.png
+  hardenedRuntime: false
+  gatekeeperAssess: false
+linux:
+  target:
+    - AppImage
+    - deb
+  category: Development
+  icon: build/icon.png
+  artifactName: ${productName}-${version}-${arch}.${ext}
+deb:
+  packageName: blaze
+  artifactName: blaze_${version}_${arch}.${ext}

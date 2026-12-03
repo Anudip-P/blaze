@@ -1,0 +1,33 @@
+# Dependencies
+node_modules
+**/node_modules
+
+# Next.js & UI build outputs
+.next
+packages/ui/.next
+packages/ui/out
+out
+
+# Package & Desktop build outputs
+dist
+**/dist
+apps/desktop/resources/core
+*.tsbuildinfo
+
+# Electron Builder & Release artifacts
+release
+apps/desktop/release
+RELEASE
+RELEASE/
+*.exe
+*.dmg
+*.AppImage
+*.deb
+*.blockmap
+builder-debug.yml
+builder-effective-config.yaml
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

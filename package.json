@@ -1,0 +1,35 @@
+{
+  "name": "blaze-editor",
+  "version": "0.1.0",
+  "description": "Blaze",
+  "author": "Anudip Paudel <anudippaudel2005@gmail.com>",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "bun --filter '*' build",
+    "build:ui": "bun --filter @blaze/ui build",
+    "build:core": "bun --filter @blaze/core build",
+    "build:desktop": "bun --filter @blaze/desktop build",
+    "build:cli": "bun --filter @blaze/cli build",
+    "build:win": "bun run build && bun run pack:win",
+    "build:mac": "bun run build && bun run pack:mac",
+    "build:linux": "bun run build && bun run pack:linux",
+    "pack": "bun --filter @blaze/desktop pack",
+    "pack:win": "bun --filter @blaze/desktop pack:win",
+    "pack:mac": "bun --filter @blaze/desktop pack:mac",
+    "pack:linux": "bun --filter @blaze/desktop pack:linux",
+    "pack:all": "bun --filter @blaze/desktop pack:all",
+    "dev:core": "bun --filter @blaze/core dev",
+    "dev:ui": "bun --filter @blaze/ui dev",
+    "dev:desktop": "bun --filter @blaze/desktop dev",
+    "typecheck": "bun --filter '*' typecheck",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.7.0"
+  }
+}

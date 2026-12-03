@@ -1,0 +1,91 @@
+name: Blaze Release CD
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0, leave blank to use package.json version)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: win
+            release_dir: RELEASE/WIN
+          - os: macos-latest
+            target: mac
+            release_dir: RELEASE/MAC
+          - os: ubuntu-latest
+            target: linux
+            release_dir: RELEASE/LINUX
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Resolve release tag & version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v$(bun -e "console.log(require('./package.json').version)")"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Run OS build & pack script
+        shell: bash
+        run: bash ./build.${{ matrix.target }}.sh
+
+      - name: Archive Portable directory for GitHub Release
+        shell: bash
+        run: |
+          PORTABLE_DIR="${{ matrix.release_dir }}/Portable_${{ matrix.target }}"
+          if [ -d "$PORTABLE_DIR" ]; then
+            if [ "${{ matrix.target }}" = "win" ]; then
+              powershell -NoProfile -Command "Compress-Archive -Path '$PORTABLE_DIR/*' -DestinationPath '${{ matrix.release_dir }}/Blaze-${{ steps.meta.outputs.tag }}-win-Portable.zip' -Force"
+            elif [ "${{ matrix.target }}" = "mac" ]; then
+              ditto -c -k --sequesterRsrc --keepParent "$PORTABLE_DIR" "${{ matrix.release_dir }}/Blaze-${{ steps.meta.outputs.tag }}-mac-Portable.zip"
+            else
+              tar -czf "${{ matrix.release_dir }}/Blaze-${{ steps.meta.outputs.tag }}-linux-Portable.tar.gz" -C "${{ matrix.release_dir }}" "Portable_${{ matrix.target }}"
+            fi
+          fi
+
+      - name: Upload ${{ matrix.target }} RELEASE folder artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RELEASE-${{ matrix.target }}-${{ steps.meta.outputs.tag }}
+          path: ${{ matrix.release_dir }}
+
+      - name: Publish to GitHub Release (${{ steps.meta.outputs.tag }})
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Blaze ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            ${{ matrix.release_dir }}/*.exe
+            ${{ matrix.release_dir }}/*.zip
+            ${{ matrix.release_dir }}/*.dmg
+            ${{ matrix.release_dir }}/*.AppImage
+            ${{ matrix.release_dir }}/*.deb
+            ${{ matrix.release_dir }}/*.tar.gz
