@@ -99,17 +99,6 @@ interface WorkbenchState {
   clearToast: () => void;
 }
 
-let macTerminalToastTimer: ReturnType<typeof setTimeout> | null = null;
-
-function showTimedToast(set: (partial: Partial<WorkbenchState>) => void, message: string, durationMs = 5000): void {
-  if (macTerminalToastTimer) clearTimeout(macTerminalToastTimer);
-  set({ errorToast: message });
-  macTerminalToastTimer = setTimeout(() => {
-    macTerminalToastTimer = null;
-    set({ errorToast: null });
-  }, durationMs);
-}
-
 export const useWorkbench = create<WorkbenchState>((set, get) => ({
   connected: false,
   platform: 'win32',
@@ -151,7 +140,7 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
         expandedDirs: { [info.workspace]: true },
       });
 
-      await get().loadDir(info.workspace);
+      if (info.workspace) await get().loadDir(info.workspace);
 
       // Restore session tabs & layout for this workspace
       try {
@@ -185,7 +174,7 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
       rpc.onEvent((ev) => {
         if (ev.channel === 'fs' && ev.event === 'changed') {
           const { expandedDirs, workspacePath } = get();
-          void get().loadDir(workspacePath);
+          if (workspacePath) void get().loadDir(workspacePath);
           for (const dir of Object.keys(expandedDirs)) {
             if (expandedDirs[dir] && dir !== workspacePath) {
               void get().loadDir(dir);
@@ -599,13 +588,6 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
   setSidebarWidth: (w: number) => set({ sidebarWidth: Math.max(170, Math.min(520, w)) }),
 
   toggleBottomPanel: (tab?: BottomTab) => {
-    const cur = get();
-    const targetsTerminal =
-      tab === 'terminal' || (!tab && !cur.bottomPanelOpen && cur.activeBottomTab === 'terminal');
-    if (cur.platform === 'darwin' && targetsTerminal) {
-      showTimedToast(set, "Sorry! Terminal isn't working on macOS right now.", 5000);
-      return;
-    }
     set((s) => {
       if (tab && s.activeBottomTab !== tab) {
         return { bottomPanelOpen: true, activeBottomTab: tab };

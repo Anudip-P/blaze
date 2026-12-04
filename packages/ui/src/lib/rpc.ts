@@ -20,6 +20,15 @@ interface PendingCall {
 
 export interface BlazeDesktopBridge {
   getConnectionInfo?: () => Promise<{ port: number; token: string; workspace?: string; platform: string }>;
+  createTerminal?: (opts: { cwd?: string; cols?: number; rows?: number }) => Promise<{
+    id: string;
+    cwd: string;
+    shellName: string;
+  }>;
+  writeTerminal?: (id: string, data: string) => void;
+  resizeTerminal?: (id: string, cols: number, rows: number) => void;
+  killTerminal?: (id: string) => void;
+  onTerminalEvent?: (cb: (event: { event: string; data: unknown }) => void) => () => void;
   minimize?: () => void;
   maximize?: () => void;
   toggleFullscreen?: () => void;

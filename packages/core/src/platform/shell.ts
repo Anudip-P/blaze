@@ -15,7 +15,7 @@ export function detectShell(
     if (pwsh) {
       return {
         bin: pwsh,
-        args: ['-NoLogo'],
+        args: ['-NoLogo', '-NoExit'],
         name: pwsh.toLowerCase().includes('pwsh') ? 'PowerShell' : 'Windows PowerShell',
       };
     }
@@ -29,15 +29,17 @@ export function detectShell(
 
   const envShell = env.SHELL;
   if (envShell) {
-    const resolved = resolveBin(envShell, [], platform, env) ?? envShell;
-    const base = resolved.split('/').pop() || 'shell';
-    return { bin: resolved, args: [], name: base };
+    const resolved = resolveBin(envShell, [], platform, env);
+    if (resolved) {
+      const base = resolved.split(/[\\/]/).pop() || 'shell';
+      return { bin: resolved, args: ['-l', '-i'], name: base };
+    }
   }
 
   for (const candidate of ['zsh', 'bash', 'sh']) {
     const resolved = resolveBin(candidate, [], platform, env);
     if (resolved) {
-      return { bin: resolved, args: [], name: candidate };
+      return { bin: resolved, args: ['-l', '-i'], name: candidate };
     }
   }
 

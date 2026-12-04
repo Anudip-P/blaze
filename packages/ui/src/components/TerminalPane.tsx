@@ -5,6 +5,38 @@ import type { Terminal as XTerm } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { rpc } from '../lib/rpc';
 
+type TermEventPayload = { id: string; data?: string; exitCode?: number };
+
+function subscribeTermEvents(handler: (event: string, payload: TermEventPayload) => void): () => void {
+  const bridge = window.blazeDesktop;
+  if (bridge?.onTerminalEvent) {
+    return bridge.onTerminalEvent((ev) => handler(ev.event, ev.data as TermEventPayload));
+  }
+  return rpc.onEvent((ev) => {
+    if (ev.channel === 'term') handler(ev.event, ev.data as TermEventPayload);
+  });
+}
+
+function createTerminal(opts: { cwd: string; cols: number; rows: number }) {
+  if (window.blazeDesktop?.createTerminal) return window.blazeDesktop.createTerminal(opts);
+  return rpc.request<{ id: string; shellName: string; cwd: string }>('term', 'create', opts);
+}
+
+function writeTerminal(id: string, data: string): void {
+  if (window.blazeDesktop?.writeTerminal) window.blazeDesktop.writeTerminal(id, data);
+  else void rpc.request('term', 'write', { id, data });
+}
+
+function resizeTerminal(id: string, cols: number, rows: number): void {
+  if (window.blazeDesktop?.resizeTerminal) window.blazeDesktop.resizeTerminal(id, cols, rows);
+  else void rpc.request('term', 'resize', { id, cols, rows });
+}
+
+function killTerminal(id: string): void {
+  if (window.blazeDesktop?.killTerminal) window.blazeDesktop.killTerminal(id);
+  else void rpc.request('term', 'kill', { id });
+}
+
 interface TerminalPaneProps {
   paneId: string;
   cwd: string;
@@ -84,21 +116,19 @@ export function TerminalPane({
       fitRef.current = fitAddon;
       xtermRef.current = term;
 
-      const bufferedEvents: Array<{ event: string; payload: { id: string; data?: string; exitCode?: number } }> = [];
+      const bufferedEvents: Array<{ event: string; payload: TermEventPayload }> = [];
       let activeId: string | null = null;
 
-      cleanupEvents = rpc.onEvent((ev) => {
-        if (ev.channel !== 'term') return;
-        const payload = ev.data as { id: string; data?: string; exitCode?: number };
+      cleanupEvents = subscribeTermEvents((event, payload) => {
         if (!activeId) {
-          bufferedEvents.push({ event: ev.event, payload });
+          bufferedEvents.push({ event, payload });
           return;
         }
         if (payload.id !== activeId) return;
 
-        if (ev.event === 'data' && payload.data) {
+        if (event === 'data' && payload.data) {
           term.write(payload.data);
-        } else if (ev.event === 'exit') {
+        } else if (event === 'exit') {
           term.writeln(`\r\n[Process exited with code ${payload.exitCode ?? 0}]`);
           onExit?.();
         }
@@ -106,15 +136,11 @@ export function TerminalPane({
 
       let created: { id: string; shellName: string; cwd: string };
       try {
-        created = await rpc.request<{ id: string; shellName: string; cwd: string }>(
-          'term',
-          'create',
-          {
-            cwd,
-            cols: term.cols || 80,
-            rows: term.rows || 24,
-          }
-        );
+        created = await createTerminal({
+          cwd,
+          cols: term.cols || 80,
+          rows: term.rows || 24,
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         term.writeln(`\x1b[31m[Terminal Error] ${msg}\x1b[0m`);
@@ -122,7 +148,7 @@ export function TerminalPane({
       }
 
       if (disposed) {
-        void rpc.request('term', 'kill', { id: created.id });
+        killTerminal(created.id);
         return;
       }
 
@@ -144,12 +170,12 @@ export function TerminalPane({
       if (pendingCmdRef.current) {
         const cmd = pendingCmdRef.current;
         pendingCmdRef.current = null;
-        void rpc.request('term', 'write', { id: created.id, data: `${cmd}\r` });
+        writeTerminal(created.id, `${cmd}\r`);
       }
 
       term.onData((data) => {
         if (termIdRef.current) {
-          void rpc.request('term', 'write', { id: termIdRef.current, data });
+          writeTerminal(termIdRef.current, data);
         }
       });
 
@@ -173,11 +199,7 @@ export function TerminalPane({
           ) {
             lastCols = term.cols;
             lastRows = term.rows;
-            void rpc.request('term', 'resize', {
-              id: termIdRef.current,
-              cols: term.cols,
-              rows: term.rows,
-            });
+            resizeTerminal(termIdRef.current, term.cols, term.rows);
           }
         }, 60);
       });
@@ -191,7 +213,7 @@ export function TerminalPane({
       cleanupEvents?.();
       resizeObserver?.disconnect();
       if (termIdRef.current) {
-        void rpc.request('term', 'kill', { id: termIdRef.current });
+        killTerminal(termIdRef.current);
         termIdRef.current = null;
       }
       termInstance?.dispose();
@@ -204,7 +226,7 @@ export function TerminalPane({
       const detail = (ev as CustomEvent<{ paneId?: string; command?: string }>).detail;
       if (!detail || detail.paneId !== paneId || !detail.command) return;
       if (termIdRef.current) {
-        void rpc.request('term', 'write', { id: termIdRef.current, data: `${detail.command}\r` });
+        writeTerminal(termIdRef.current, `${detail.command}\r`);
       } else {
         pendingCmdRef.current = detail.command;
       }
@@ -212,10 +234,10 @@ export function TerminalPane({
     const onRunnerStopPane = (ev: Event) => {
       const detail = (ev as CustomEvent<{ paneId?: string }>).detail;
       if (!detail || detail.paneId !== paneId || !termIdRef.current) return;
-      void rpc.request('term', 'write', { id: termIdRef.current, data: '\x03' });
+      writeTerminal(termIdRef.current, '\x03');
       setTimeout(() => {
         if (termIdRef.current) {
-          void rpc.request('term', 'write', { id: termIdRef.current, data: '\x03' });
+          writeTerminal(termIdRef.current, '\x03');
         }
       }, 150);
     };
@@ -235,11 +257,7 @@ export function TerminalPane({
     term.options.fontSize = fontSize;
     fit.fit();
     if (termIdRef.current && term.cols > 1 && term.rows > 1) {
-      void rpc.request('term', 'resize', {
-        id: termIdRef.current,
-        cols: term.cols,
-        rows: term.rows,
-      });
+      resizeTerminal(termIdRef.current, term.cols, term.rows);
     }
   }, [fontSize]);
 

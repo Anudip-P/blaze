@@ -125,6 +125,12 @@ body {
   -webkit-backdrop-filter: blur(20px) saturate(160%);
 }
 
+/* Keep application menus above editor panes, virtualized rows, and panels. */
+.context-view,
+.monaco-menu-container {
+  z-index: 10000 !important;
+}
+
 button,
 input,
 select,

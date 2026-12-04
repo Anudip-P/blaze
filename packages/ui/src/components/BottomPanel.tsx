@@ -23,7 +23,6 @@ export function BottomPanel({
     activeBottomTab,
     workspacePath,
     activeTabPath,
-    platform,
     toggleBottomPanel,
   } = useWorkbench();
 
@@ -31,6 +30,7 @@ export function BottomPanel({
   const [activeTermTabId, setActiveTermTabId] = useState<string | null>(null);
   const [focusedPaneId, setFocusedPaneId] = useState<string | null>(null);
   const runnerRef = useRef<{ tabId: string; paneId: string } | null>(null);
+  const autoCreateRequested = useRef(false);
 
   useEffect(() => {
     const onRunnerExec = (ev: Event) => {
@@ -123,7 +123,7 @@ export function BottomPanel({
           ? {
               ...t,
               direction,
-              panes: [...t.panes, { paneId, cwd: cwd || workspacePath, title: 'powershell' }],
+              panes: [...t.panes, { paneId, cwd: cwd || workspacePath, title: 'terminal' }],
             }
           : t
       )
@@ -133,11 +133,17 @@ export function BottomPanel({
 
   // Auto-create initial terminal only when panel opens with 0 terminals
   useEffect(() => {
-    if (platform === 'darwin') return;
-    if (bottomPanelOpen && activeBottomTab === 'terminal' && termTabs.length === 0) {
+    if (!bottomPanelOpen || activeBottomTab !== 'terminal' || termTabs.length > 0) {
+      autoCreateRequested.current = false;
+      return;
+    }
+    // React Strict Mode replays effects on mount. Keep this idempotent because
+    // concurrent PTY startup can make Linux node-pty sessions exit with SIGHUP.
+    if (!autoCreateRequested.current) {
+      autoCreateRequested.current = true;
       createTermTab();
     }
-  }, [bottomPanelOpen, activeBottomTab, platform, workspacePath]);
+  }, [bottomPanelOpen, activeBottomTab, workspacePath]);
 
   const killFocusedPane = () => {
     if (!activeTermTabId || !focusedPaneId) return;

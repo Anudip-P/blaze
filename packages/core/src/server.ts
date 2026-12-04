@@ -31,13 +31,14 @@ interface WsData {
 export function startCoreServer(options: CoreServerOptions = {}) {
   const token = options.token ?? crypto.randomUUID();
   const uiDir = options.uiDir ? path.resolve(options.uiDir) : null;
-  let currentWorkspace = options.workspace ? path.resolve(options.workspace) : process.cwd();
+  let currentWorkspace = options.workspace ? path.resolve(options.workspace) : '';
+  const serviceRoot = currentWorkspace || os.homedir();
   let watcher: WorkspaceWatcher | null = null;
   const clients = new Set<ServerWebSocket<WsData>>();
   const termManager = new TerminalManager((ev) => broadcast(ev));
-  const configManager = new ConfigManager(currentWorkspace);
-  const themeManager = new ThemeManager(currentWorkspace, (ev) => broadcast(ev));
-  const lspManager = new LspManager(currentWorkspace, (ev) => broadcast(ev));
+  const configManager = new ConfigManager(serviceRoot);
+  const themeManager = new ThemeManager(serviceRoot, (ev) => broadcast(ev));
+  const lspManager = new LspManager(serviceRoot, (ev) => broadcast(ev));
   const previewServer = new LivePreviewServer();
   void themeManager.reloadAll().then(() => themeManager.startWatching());
 
@@ -85,7 +86,10 @@ export function startCoreServer(options: CoreServerOptions = {}) {
   }
 
   async function setWorkspace(rootPath: string): Promise<string> {
-    currentWorkspace = path.resolve(rootPath);
+    const resolved = path.resolve(rootPath);
+    const stat = await fs.stat(resolved);
+    if (!stat.isDirectory()) throw new Error(`Workspace must be a directory: ${resolved}`);
+    currentWorkspace = resolved;
     configManager.setWorkspace(currentWorkspace);
     themeManager.setWorkspace(currentWorkspace);
     lspManager.setWorkspace(currentWorkspace);
@@ -131,6 +135,7 @@ export function startCoreServer(options: CoreServerOptions = {}) {
           return { workspace: root };
         }
         case 'startPreview':
+          if (!currentWorkspace) throw new Error('Open a folder before starting a preview');
           return previewServer.start(currentWorkspace);
         case 'stopPreview':
           previewServer.stop();

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { DesktopTerminalManager } from './terminal';
 
 interface WindowState {
   x?: number;
@@ -17,6 +18,7 @@ interface WindowState {
 let mainWindow: BrowserWindow | null = null;
 let coreProcess: ChildProcess | null = null;
 let coreInfo: { port: number; token: string; workspace: string; platform: string } | null = null;
+let terminalManager: DesktopTerminalManager | null = null;
 
 function getWindowStatePath(): string {
   return path.join(app.getPath('userData'), 'window-state.json');
@@ -83,13 +85,17 @@ function resolveCorePaths(): { coreEntry: string; uiDir: string; isDev: boolean 
   };
 }
 
-function resolveInitialWorkspace(argv: string[]): string {
+function resolveInitialWorkspace(argv: string[]): { workspace: string; file?: string } {
   const args = argv.slice(app.isPackaged ? 1 : 2);
-  const candidate = args.find((a) => !a.startsWith('-'));
+  const candidate = args.find((a) => !a.startsWith('-') && fs.existsSync(path.resolve(a)));
   if (candidate) {
-    return path.resolve(candidate);
+    const resolved = path.resolve(candidate);
+    try {
+      if (fs.statSync(resolved).isFile()) return { workspace: path.dirname(resolved), file: resolved };
+      if (fs.statSync(resolved).isDirectory()) return { workspace: resolved };
+    } catch {}
   }
-  return process.cwd();
+  return { workspace: '' };
 }
 
 async function spawnCore(workspace: string): Promise<{ port: number; token: string }> {
@@ -140,7 +146,7 @@ async function spawnCore(workspace: string): Promise<{ port: number; token: stri
   });
 }
 
-function createWindow(port: number, token: string): void {
+function createWindow(port: number, token: string, initialFile?: string): void {
   const state = loadWindowState();
   const isMac = process.platform === 'darwin';
   const win11 = isWindows11();
@@ -305,7 +311,9 @@ function createWindow(port: number, token: string): void {
     mainWindow = null;
   });
 
-  void mainWindow.loadURL(`http://127.0.0.1:${port}/?token=${encodeURIComponent(token)}`);
+  const query = new URLSearchParams({ token });
+  if (initialFile) query.set('file', initialFile);
+  void mainWindow.loadURL(`http://127.0.0.1:${port}/?${query.toString()}`);
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -320,11 +328,32 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    const workspace = resolveInitialWorkspace(process.argv);
-    const { port, token } = await spawnCore(workspace);
-    coreInfo = { port, token, workspace, platform: process.platform };
+    // Disable libuv io_uring on Linux for the PTY backend; node-pty has
+    // reported shells receiving SIGHUP when this path is enabled.
+    if (process.platform === 'linux') process.env.UV_USE_IO_URING ??= '0';
+    const coreResourceDir = app.isPackaged
+      ? path.join(process.resourcesPath, 'core')
+      : path.join(path.resolve(app.getAppPath(), '..', '..'), 'packages', 'core');
+    terminalManager = new DesktopTerminalManager(
+      (ev) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('blaze:term:event', ev);
+      },
+      coreResourceDir
+    );
+    const initial = resolveInitialWorkspace(process.argv);
+    const { port, token } = await spawnCore(initial.workspace);
+    coreInfo = { port, token, workspace: initial.workspace, platform: process.platform };
 
     ipcMain.handle('blaze:getConnectionInfo', () => coreInfo);
+    ipcMain.handle('blaze:term:create', (_event, opts: { cwd?: string; cols?: number; rows?: number }) => {
+      if (!terminalManager) throw new Error('Terminal service is unavailable');
+      return terminalManager.create(opts);
+    });
+    ipcMain.on('blaze:term:write', (_event, id: string, data: string) => terminalManager?.write(id, data));
+    ipcMain.on('blaze:term:resize', (_event, id: string, cols: number, rows: number) =>
+      terminalManager?.resize(id, cols, rows)
+    );
+    ipcMain.on('blaze:term:kill', (_event, id: string) => terminalManager?.kill(id));
     ipcMain.on('blaze:window:minimize', () => mainWindow?.minimize());
     ipcMain.on('blaze:window:maximize', () => {
       if (!mainWindow) return;
@@ -363,7 +392,7 @@ if (!gotLock) {
       }
     });
 
-    createWindow(port, token);
+    createWindow(port, token, initial.file);
   });
 
   app.on('window-all-closed', () => {
@@ -372,6 +401,7 @@ if (!gotLock) {
   });
 
   app.on('before-quit', () => {
+    terminalManager?.killAll();
     coreProcess?.kill();
   });
 }

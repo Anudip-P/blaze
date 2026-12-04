@@ -11,11 +11,11 @@ function main() {
     process.exit(0);
   }
 
-  const target = args[0] ? path.resolve(args[0]) : process.cwd();
+  const target = args[0] ? path.resolve(args[0]) : undefined;
   const repoDesktop = path.resolve(import.meta.dirname, '..', '..', '..', 'apps', 'desktop');
 
   if (fs.existsSync(repoDesktop)) {
-    const child = spawn('bun', ['run', 'dev', target], {
+    const child = spawn('bun', ['run', 'dev', ...(target ? [target] : [])], {
       cwd: repoDesktop,
       stdio: 'inherit',
       detached: true,
@@ -24,7 +24,7 @@ function main() {
     return;
   }
 
-  console.error(`Blaze desktop binary not found. Target workspace: ${target}`);
+  console.error(`Blaze desktop binary not found.${target ? ` Target: ${target}` : ''}`);
   process.exit(1);
 }
 

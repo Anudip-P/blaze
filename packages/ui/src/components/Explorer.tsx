@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ChevronDown,
@@ -459,7 +460,7 @@ export function Explorer() {
         </div>
       </div>
 
-      {contextMenu && (
+      {contextMenu && createPortal((
         <div
           className="glass-surface"
           style={{
@@ -470,7 +471,7 @@ export function Explorer() {
             borderRadius: 8,
             padding: 4,
             minWidth: 195,
-            zIndex: 100,
+            zIndex: 10000,
             boxShadow: '0 12px 32px rgba(0,0,0,0.35)',
           }}
         >
@@ -622,7 +623,7 @@ export function Explorer() {
             </>
           )}
         </div>
-      )}
+      ), document.body)}
     </div>
   );
 }

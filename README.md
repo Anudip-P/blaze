@@ -262,4 +262,4 @@ bun run pack:linux
 
 Found a bug, facing an issue, or have a feature request? Feel free to open an **issue** here.
 
-For anything critical or urgent, reach out at sudarshan0sharma.mail@gmail.com.
+For anything critical or urgent, reach out at anudippaudel2005@gmail.com.

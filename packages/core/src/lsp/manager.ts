@@ -26,6 +26,7 @@ export class LspManager {
   constructor(private workspaceRoot: string, private emit: (ev: RpcEvent) => void) {}
 
   setWorkspace(root: string): void {
+    if (path.resolve(root) !== this.workspaceRoot) this.stopAll();
     this.workspaceRoot = path.resolve(root);
   }
 
@@ -55,8 +56,8 @@ export class LspManager {
   }
 
   private getExtraBinDirs(): string[] {
-    if (process.platform === 'win32') return [];
     const home = os.homedir();
+    if (process.platform === 'win32') return [path.join(home, 'go', 'bin')];
     return [
       path.join(home, '.bun', 'bin'),
       '/opt/homebrew/bin',
@@ -119,7 +120,26 @@ export class LspManager {
     const installDir = this.getInstallDir(def);
     await fs.mkdir(installDir, { recursive: true });
 
-    if (def.install.type === 'npm') {
+    if (def.install.type === 'system') {
+      throw new Error(def.install.hint);
+    } else if (def.install.type === 'go') {
+      const env = this.getAugmentedEnv();
+      const pkg = def.install.pkg;
+      const goBin = resolveBin('go', this.getExtraBinDirs(), process.platform, env);
+      if (!goBin) throw new Error('Go was not found in PATH; install Go to install gopls.');
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(goBin, ['install', pkg], {
+          env,
+          windowsHide: true,
+          shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(goBin),
+        });
+        child.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`Failed to install ${def.id} (exit ${code})`));
+        });
+        child.on('error', reject);
+      });
+    } else if (def.install.type === 'npm') {
       const env = this.getAugmentedEnv();
       const extraDirs = this.getExtraBinDirs();
       const bunBin = resolveBin('bun', extraDirs, process.platform, env);
@@ -144,7 +164,9 @@ export class LspManager {
         child.on('error', reject);
       });
     } else {
-      const pattern = def.install.assetPatterns[process.platform];
+      const rawPattern = def.install.assetPatterns[process.platform];
+      const arch = process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch;
+      const pattern = rawPattern?.replaceAll('{arch}', arch);
       if (!pattern) {
         throw new Error(`No release asset pattern configured for ${def.id} on ${process.platform}`);
       }
@@ -309,7 +331,7 @@ export class LspManager {
     if (!bin) return false;
 
     const proc = spawn(bin, def.args, {
-      cwd: this.workspaceRoot,
+      cwd: this.workspaceRoot || os.homedir(),
       env: this.getAugmentedEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -362,13 +384,13 @@ export class LspManager {
       await Promise.race([
         this.sendRequest(id, 'initialize', {
           processId: process.pid,
-          rootUri: toFileUri(this.workspaceRoot),
-          workspaceFolders: [
+          rootUri: this.workspaceRoot ? toFileUri(this.workspaceRoot) : null,
+          workspaceFolders: this.workspaceRoot ? [
             {
               uri: toFileUri(this.workspaceRoot),
               name: path.basename(this.workspaceRoot) || 'workspace',
             },
-          ],
+          ] : null,
           initializationOptions,
           capabilities: {
             textDocument: {

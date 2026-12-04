@@ -337,6 +337,8 @@ export function Workbench() {
 
   useEffect(() => {
     void connect().then(async () => {
+      const initialFile = new URL(window.location.href).searchParams.get('file');
+      if (initialFile) await useWorkbench.getState().openFile(initialFile).catch(() => {});
       try {
         const cfg = await rpc.request<ConfigSnapshot>('config', 'get');
         await applyThemeAndConfig(cfg);

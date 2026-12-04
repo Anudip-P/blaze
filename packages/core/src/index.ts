@@ -1,5 +1,3 @@
-import { startCoreServer } from './server.ts';
-
 function parseArgs(argv: string[]) {
   let port = 0;
   let token: string | undefined;
@@ -23,6 +21,8 @@ function parseArgs(argv: string[]) {
 }
 
 if (import.meta.main) {
+  if (process.platform === 'linux') process.env.UV_USE_IO_URING ??= '0';
+  const { startCoreServer } = await import('./server.ts');
   const args = parseArgs(process.argv.slice(2));
   const instance = startCoreServer(args);
   // Emit single-line readiness marker for the Electron shell

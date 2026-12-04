@@ -5,6 +5,8 @@ export interface LspServerDef {
   version: string;
   install:
     | { type: 'npm'; pkg: string; bin: string }
+    | { type: 'go'; pkg: string; bin: string }
+    | { type: 'system'; bin: string; hint: string }
     | {
         type: 'github';
         repo: string;
@@ -43,9 +45,9 @@ export const LSP_REGISTRY: LspServerDef[] = [
       type: 'github',
       repo: 'rust-lang/rust-analyzer',
       assetPatterns: {
-        win32: 'rust-analyzer-x86_64-pc-windows-msvc.zip',
-        darwin: 'rust-analyzer-aarch64-apple-darwin.gz',
-        linux: 'rust-analyzer-x86_64-unknown-linux-gnu.gz',
+        win32: 'rust-analyzer-{arch}-pc-windows-msvc.zip',
+        darwin: 'rust-analyzer-{arch}-apple-darwin.gz',
+        linux: 'rust-analyzer-{arch}-unknown-linux-gnu.gz',
       },
       bin: 'rust-analyzer',
     },
@@ -57,12 +59,7 @@ export const LSP_REGISTRY: LspServerDef[] = [
     name: 'gopls (Go)',
     languages: ['go'],
     version: 'latest',
-    install: {
-      type: 'github',
-      repo: 'golang/tools',
-      assetPatterns: { win32: 'gopls.exe', darwin: 'gopls', linux: 'gopls' },
-      bin: 'gopls',
-    },
+    install: { type: 'go', pkg: 'golang.org/x/tools/gopls@latest', bin: 'gopls' },
     args: ['serve'],
     transport: 'stdio',
   },
@@ -220,12 +217,7 @@ export const LSP_REGISTRY: LspServerDef[] = [
     name: 'Dart / Flutter (dart language-server)',
     languages: ['dart'],
     version: 'system',
-    install: {
-      type: 'github',
-      repo: 'dart-lang/sdk',
-      assetPatterns: { win32: 'dart.exe', darwin: 'dart', linux: 'dart' },
-      bin: 'dart',
-    },
+    install: { type: 'system', bin: 'dart', hint: 'Install the Dart SDK and add dart to PATH.' },
     args: ['language-server', '--protocol=lsp'],
     transport: 'stdio',
   },

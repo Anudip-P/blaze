@@ -23,24 +23,21 @@ function ensureSpawnHelperExecutable(baseDir: string): void {
   }
 }
 
-function loadNodePty(): typeof ptyTypes {
+export function loadNodePtyFrom(baseDir: string): typeof ptyTypes {
+  ensureSpawnHelperExecutable(baseDir);
+  const baseRequire = createRequire(path.join(baseDir, 'package.json'));
   try {
-    return createRequire(import.meta.url)('@lydell/node-pty') as typeof ptyTypes;
+    return baseRequire('@lydell/node-pty') as typeof ptyTypes;
   } catch {
-    const exeDir = path.dirname(process.execPath);
-    ensureSpawnHelperExecutable(exeDir);
-    const exeRequire = createRequire(path.join(exeDir, 'package.json'));
     const candidates = [
-      path.join(exeDir, 'node_modules', '@lydell', 'node-pty', 'index.js'),
-      path.join(exeDir, 'node_modules', '@lydell', 'node-pty', 'lib', 'index.js'),
-      path.join(exeDir, 'node_modules', '@lydell', `node-pty-${process.platform}-${process.arch}`, 'index.js'),
-      path.join(exeDir, 'node_modules', '@lydell', `node-pty-${process.platform}-${process.arch}`, 'lib', 'index.js'),
-      '@lydell/node-pty',
+      path.join(baseDir, 'node_modules', '@lydell', 'node-pty', 'index.js'),
+      path.join(baseDir, 'node_modules', '@lydell', `node-pty-${process.platform}-${process.arch}`, 'index.js'),
+      path.join(baseDir, 'node_modules', '@lydell', `node-pty-${process.platform}-${process.arch}`, 'lib', 'index.js'),
     ];
     let lastErr: unknown;
     for (const candidate of candidates) {
       try {
-        return exeRequire(candidate) as typeof ptyTypes;
+        return baseRequire(candidate) as typeof ptyTypes;
       } catch (err) {
         lastErr = err;
       }
@@ -49,7 +46,16 @@ function loadNodePty(): typeof ptyTypes {
   }
 }
 
-const pty = loadNodePty();
+function loadNodePty(): typeof ptyTypes {
+  try {
+    return createRequire(import.meta.url)('@lydell/node-pty') as typeof ptyTypes;
+  } catch {
+    const exeDir = path.dirname(process.execPath);
+    return loadNodePtyFrom(exeDir);
+  }
+}
+
+if (process.platform === 'linux') process.env.UV_USE_IO_URING ??= '0';
 
 export interface TermSession {
   id: string;
@@ -60,8 +66,11 @@ export interface TermSession {
 
 export class TerminalManager {
   private sessions = new Map<string, TermSession>();
+  private pty: typeof ptyTypes;
 
-  constructor(private emit: (ev: RpcEvent) => void) {}
+  constructor(private emit: (ev: RpcEvent) => void, ptyModule: typeof ptyTypes = loadNodePty()) {
+    this.pty = ptyModule;
+  }
 
   create(opts: { cwd?: string; cols?: number; rows?: number; profile?: string } = {}): {
     id: string;
@@ -70,8 +79,13 @@ export class TerminalManager {
   } {
     const id = crypto.randomUUID();
     const shell = detectShell();
-    const resolvedCwd = opts.cwd ? path.resolve(opts.cwd) : process.cwd();
-    const cwd = fs.existsSync(resolvedCwd) ? resolvedCwd : os.homedir();
+    const resolvedCwd = opts.cwd ? path.resolve(opts.cwd) : os.homedir();
+    let cwd = os.homedir();
+    try {
+      if (fs.statSync(resolvedCwd).isDirectory()) cwd = resolvedCwd;
+    } catch {
+      // A stale tab cwd should not prevent the terminal from opening.
+    }
     const cols = opts.cols && opts.cols > 0 ? opts.cols : 80;
     const rows = opts.rows && opts.rows > 0 ? opts.rows : 24;
 
@@ -88,7 +102,7 @@ export class TerminalManager {
       }
     }
 
-    const ptyProcess = pty.spawn(shell.bin, shell.args, {
+    const ptyProcess = this.pty.spawn(shell.bin, shell.args, {
       name: 'xterm-256color',
       cols,
       rows,
@@ -100,9 +114,10 @@ export class TerminalManager {
       this.emit({ channel: 'term', event: 'data', data: { id, data } });
     });
 
-    ptyProcess.onExit(({ exitCode }) => {
+    ptyProcess.onExit(({ exitCode, signal }) => {
       this.sessions.delete(id);
-      this.emit({ channel: 'term', event: 'exit', data: { id, exitCode } });
+      const resolvedExitCode = signal ? 128 + signal : exitCode;
+      this.emit({ channel: 'term', event: 'exit', data: { id, exitCode: resolvedExitCode, signal } });
     });
 
     this.sessions.set(id, { id, ptyProcess, cwd, shellName: shell.name });

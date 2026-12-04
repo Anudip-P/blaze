@@ -123,7 +123,7 @@ export function HelpMenu({ isLightTheme = false }: { isLightTheme?: boolean }) {
 
             <button
               type="button"
-              onClick={() => openExternalUrl('https://github.com/username/blaze')}
+              onClick={() => openExternalUrl('https://github.com/Anudip-P/blaze')}
               style={menuItemStyle}
             >
               <span style={menuLeftStyle}>
@@ -137,7 +137,7 @@ export function HelpMenu({ isLightTheme = false }: { isLightTheme?: boolean }) {
 
             <button
               type="button"
-              onClick={() => openExternalUrl('https://github.com/username/blaze/issues')}
+              onClick={() => openExternalUrl('https://github.com/Anudip-P/blaze/issues')}
               style={menuItemStyle}
             >
               <span style={menuLeftStyle}>
@@ -149,7 +149,7 @@ export function HelpMenu({ isLightTheme = false }: { isLightTheme?: boolean }) {
 
             <button
               type="button"
-              onClick={() => openExternalUrl('https://github.com/username/blaze/issues')}
+              onClick={() => openExternalUrl('https://github.com/Anudip-P/blaze/issues')}
               style={menuItemStyle}
             >
               <span style={menuLeftStyle}>
@@ -227,7 +227,7 @@ export function HelpMenu({ isLightTheme = false }: { isLightTheme?: boolean }) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => openExternalUrl('https://github.com/username/blaze')}
+                  onClick={() => openExternalUrl('https://github.com/Anudip-P/blaze')}
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
@@ -242,7 +242,7 @@ export function HelpMenu({ isLightTheme = false }: { isLightTheme?: boolean }) {
                     textDecoration: 'none',
                   }}
                 >
-                  <span>github.com/username/blaze</span>
+                  <span>github.com/Anudip-P/blaze</span>
                   <ExternalLink size={11} />
                 </button>
               </div>

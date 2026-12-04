@@ -10,6 +10,17 @@ contextBridge.exposeInMainWorld('blazeDesktop', {
     arch: process.arch,
   },
   getConnectionInfo: () => ipcRenderer.invoke('blaze:getConnectionInfo'),
+  createTerminal: (opts: { cwd?: string; cols?: number; rows?: number }) =>
+    ipcRenderer.invoke('blaze:term:create', opts),
+  writeTerminal: (id: string, data: string) => ipcRenderer.send('blaze:term:write', id, data),
+  resizeTerminal: (id: string, cols: number, rows: number) =>
+    ipcRenderer.send('blaze:term:resize', id, cols, rows),
+  killTerminal: (id: string) => ipcRenderer.send('blaze:term:kill', id),
+  onTerminalEvent: (cb: (event: { event: string; data: unknown }) => void) => {
+    const handler = (_ev: unknown, event: { event: string; data: unknown }) => cb(event);
+    ipcRenderer.on('blaze:term:event', handler);
+    return () => ipcRenderer.removeListener('blaze:term:event', handler);
+  },
   minimize: () => ipcRenderer.send('blaze:window:minimize'),
   maximize: () => ipcRenderer.send('blaze:window:maximize'),
   toggleFullscreen: () => ipcRenderer.send('blaze:window:toggleFullscreen'),
