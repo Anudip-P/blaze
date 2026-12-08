@@ -14,6 +14,9 @@ echo "[Blaze] Cleaning previous Windows desktop release..."
 rm -rf apps/desktop/release RELEASE/WIN
 
 echo "[Blaze] Packing Windows build..."
+if [ -z "${CSC_LINK:-}" ] && [ -z "${WIN_CSC_LINK:-}" ]; then
+  export CSC_IDENTITY_AUTO_DISCOVERY=false
+fi
 bun run pack:win
 
 echo "[Blaze] Organizing RELEASE/WIN..."

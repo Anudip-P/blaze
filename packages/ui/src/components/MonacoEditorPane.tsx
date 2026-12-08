@@ -403,8 +403,18 @@ export function MonacoEditorPane({
         editor.setPosition({ lineNumber: line, column: 1 });
         editor.focus();
       };
+      const onFocusEditor = () => {
+        const { activeGroup, splitTabPath: stp } = useWorkbench.getState();
+        const targetGroup = stp ? activeGroup : 1;
+        if (group !== targetGroup) return;
+        requestAnimationFrame(() => editor.focus());
+      };
       window.addEventListener('blaze:revealLine', onRevealLine);
-      return () => window.removeEventListener('blaze:revealLine', onRevealLine);
+      window.addEventListener('blaze:focusEditor', onFocusEditor);
+      return () => {
+        window.removeEventListener('blaze:revealLine', onRevealLine);
+        window.removeEventListener('blaze:focusEditor', onFocusEditor);
+      };
     };
 
     let cleanupReveal: (() => void) | undefined;
@@ -527,13 +537,16 @@ export function MonacoEditorPane({
     prevPathRef.current = activeTab.path;
     setImgZoom(1);
     const pendingPos = consumePendingLspReveal(activeTab.path);
+    const preserveFocus = useWorkbench.getState().consumePreserveEditorFocus(activeTab.path);
     requestAnimationFrame(() => {
       editor.layout();
       if (pendingPos) {
         editor.setPosition(pendingPos);
         editor.revealPositionInCenter(pendingPos);
       }
-      editor.focus();
+      if (!preserveFocus || pendingPos) {
+        editor.focus();
+      }
     });
   }, [activeTab?.path, isBlockedBinary, showCanvas, showKanban, showDocument, showErd, showApi]);
 

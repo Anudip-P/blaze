@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { rpc } from '../lib/rpc';
 import { baseName, detectLanguage, dirName, joinPath } from '../lib/languages';
+import { isPathEqualOrInside, replacePathPrefix } from '../lib/explorerUtils';
 
 let modelReaderFn: ((filePath: string) => string | undefined) | null = null;
 
@@ -58,14 +59,17 @@ interface WorkbenchState {
   tabHistory: string[];
   closedTabs: string[];
   cursor: { line: number; col: number };
+  preserveFocusForPath: string | null;
 
   connect: () => Promise<void>;
   setWorkspace: (dirPath: string) => Promise<void>;
   loadDir: (dirPath: string) => Promise<void>;
+  refreshWorkspaceDirs: () => Promise<void>;
   toggleDir: (dirPath: string) => Promise<void>;
   collapseAllDirs: () => void;
   browserUrl: string;
-  openFile: (filePath: string, group?: 1 | 2) => Promise<void>;
+  openFile: (filePath: string, group?: 1 | 2, opts?: { preserveFocus?: boolean }) => Promise<void>;
+  consumePreserveEditorFocus: (filePath: string) => boolean;
   openInSplit: (filePath?: string) => Promise<void>;
   closeSplit: () => void;
   setActiveGroup: (group: 1 | 2) => void;
@@ -87,9 +91,9 @@ interface WorkbenchState {
 
   createFile: (parentDir: string, name: string) => Promise<string>;
   createDir: (parentDir: string, name: string) => Promise<string>;
-  renamePath: (oldPath: string, newPath: string) => Promise<void>;
-  duplicatePath: (srcPath: string) => Promise<void>;
-  copyPath: (srcPath: string, targetDir: string) => Promise<void>;
+  renamePath: (oldPath: string, newPath: string) => Promise<string>;
+  duplicatePath: (srcPath: string) => Promise<string>;
+  copyPath: (srcPath: string, targetDir: string) => Promise<string>;
   deletePath: (targetPath: string, permanent?: boolean) => Promise<void>;
 
   toggleSidebar: (view?: SidebarView) => void;
@@ -123,6 +127,7 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
   tabHistory: [],
   closedTabs: [],
   cursor: { line: 1, col: 1 },
+  preserveFocusForPath: null,
   browserUrl: '',
 
   connect: async () => {
@@ -204,6 +209,16 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
     }));
   },
 
+  refreshWorkspaceDirs: async () => {
+    const { workspacePath, expandedDirs } = get();
+    if (!workspacePath) return;
+    await get().loadDir(workspacePath).catch(() => {});
+    const expanded = Object.keys(expandedDirs).filter(
+      (dir) => expandedDirs[dir] && dir !== workspacePath
+    );
+    await Promise.all(expanded.map((dir) => get().loadDir(dir).catch(() => {})));
+  },
+
   toggleDir: async (dirPath: string) => {
     const isExpanded = !!get().expandedDirs[dirPath];
     if (isExpanded) {
@@ -250,14 +265,32 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
     }));
   },
 
-  openFile: async (filePath: string, group?: 1 | 2) => {
+  consumePreserveEditorFocus: (filePath: string) => {
+    const target = get().preserveFocusForPath;
+    if (target && target === filePath) {
+      set({ preserveFocusForPath: null });
+      return true;
+    }
+    return false;
+  },
+
+  openFile: async (filePath: string, group?: 1 | 2, opts?: { preserveFocus?: boolean }) => {
+    const preserveFocus = Boolean(opts?.preserveFocus);
     const targetGroup = group ?? get().activeGroup;
     const existing = get().tabs.find((t) => t.path === filePath);
     if (existing) {
       if (targetGroup === 2) {
-        set({ splitTabPath: filePath, activeGroup: 2 });
+        set({
+          splitTabPath: filePath,
+          activeGroup: 2,
+          preserveFocusForPath: preserveFocus ? filePath : null,
+        });
       } else {
-        get().setActiveTab(filePath);
+        set((s) => ({
+          activeTabPath: filePath,
+          tabHistory: [filePath, ...s.tabHistory.filter((p) => p !== filePath)],
+          preserveFocusForPath: preserveFocus ? filePath : null,
+        }));
       }
       return;
     }
@@ -295,6 +328,7 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
         tabs: [...s.tabs, newTab],
         activeTabPath: newTab.path,
         tabHistory: [newTab.path, ...s.tabHistory.filter((p) => p !== newTab.path)],
+        preserveFocusForPath: preserveFocus ? newTab.path : null,
       }));
       return;
     }
@@ -337,6 +371,7 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
       activeGroup: targetGroup,
       tabHistory: [newTab.path, ...s.tabHistory.filter((p) => p !== newTab.path)],
       errorToast: caseMismatchWarning ?? s.errorToast,
+      preserveFocusForPath: preserveFocus ? newTab.path : null,
     }));
   },
 
@@ -447,7 +482,7 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
 
   saveTab: async (filePath?: string) => {
     const targetPath = filePath ?? get().activeTabPath;
-    if (!targetPath || targetPath === 'blaze://settings') return;
+    if (!targetPath || targetPath.startsWith('blaze://')) return;
     const tab = get().tabs.find((t) => t.path === targetPath);
     if (!tab) return;
 
@@ -504,6 +539,7 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
     set((s) => ({
       activeTabPath: filePath,
       tabHistory: [filePath, ...s.tabHistory.filter((p) => p !== filePath)],
+      preserveFocusForPath: null,
     }));
   },
 
@@ -526,53 +562,148 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
   setCursor: (line: number, col: number) => set({ cursor: { line, col } }),
 
   createFile: async (parentDir: string, name: string) => {
-    const target = joinPath(parentDir, name);
-    await rpc.request('fs', 'createFile', { path: target, content: '' });
-    await get().loadDir(parentDir);
-    await get().openFile(target);
-    return target;
+    try {
+      const target = joinPath(parentDir, name);
+      await rpc.request('fs', 'createFile', { path: target, content: '' });
+      await get().loadDir(parentDir);
+      await get().openFile(target);
+      return target;
+    } catch (err) {
+      set({ errorToast: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   },
 
   createDir: async (parentDir: string, name: string) => {
-    const target = joinPath(parentDir, name);
-    await rpc.request('fs', 'createDir', { path: target });
-    await get().loadDir(parentDir);
-    return target;
+    try {
+      const target = joinPath(parentDir, name);
+      await rpc.request('fs', 'createDir', { path: target });
+      await get().loadDir(parentDir);
+      return target;
+    } catch (err) {
+      set({ errorToast: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   },
 
   renamePath: async (oldPath: string, newPath: string) => {
-    const res = await rpc.request<{ path: string }>('fs', 'renamePath', { oldPath, newPath });
-    await get().loadDir(dirName(oldPath));
-    if (dirName(oldPath) !== dirName(newPath)) {
-      await get().loadDir(dirName(newPath));
+    if (oldPath === newPath) return oldPath;
+    if (isPathEqualOrInside(newPath, oldPath)) {
+      const msg = 'Cannot move a folder into itself';
+      set({ errorToast: msg });
+      throw new Error(msg);
     }
-    set((s) => ({
-      tabs: s.tabs.map((t) =>
-        t.path === oldPath ? { ...t, path: res.path, name: baseName(res.path) } : t
-      ),
-      activeTabPath: s.activeTabPath === oldPath ? res.path : s.activeTabPath,
-    }));
+    try {
+      const res = await rpc.request<{ path: string }>('fs', 'renamePath', { oldPath, newPath });
+      const newResolved = res.path;
+      const oldParent = dirName(oldPath);
+      const newParent = dirName(newResolved);
+
+      set((s) => {
+        const nextExpanded: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(s.expandedDirs)) {
+          nextExpanded[isPathEqualOrInside(k, oldPath) ? replacePathPrefix(k, oldPath, newResolved) : k] = v;
+        }
+        const nextCache: Record<string, DirEntry[]> = {};
+        for (const [k, entries] of Object.entries(s.dirCache)) {
+          const nextKey = isPathEqualOrInside(k, oldPath) ? replacePathPrefix(k, oldPath, newResolved) : k;
+          nextCache[nextKey] = entries.map((e) =>
+            isPathEqualOrInside(e.path, oldPath)
+              ? { ...e, path: replacePathPrefix(e.path, oldPath, newResolved) }
+              : e
+          );
+        }
+        return {
+          expandedDirs: nextExpanded,
+          dirCache: nextCache,
+          tabs: s.tabs.map((t) => {
+            if (!isPathEqualOrInside(t.path, oldPath)) return t;
+            const updatedPath = replacePathPrefix(t.path, oldPath, newResolved);
+            return { ...t, path: updatedPath, name: baseName(updatedPath) };
+          }),
+          activeTabPath:
+            s.activeTabPath && isPathEqualOrInside(s.activeTabPath, oldPath)
+              ? replacePathPrefix(s.activeTabPath, oldPath, newResolved)
+              : s.activeTabPath,
+          splitTabPath:
+            s.splitTabPath && isPathEqualOrInside(s.splitTabPath, oldPath)
+              ? replacePathPrefix(s.splitTabPath, oldPath, newResolved)
+              : s.splitTabPath,
+          tabHistory: s.tabHistory.map((p) =>
+            isPathEqualOrInside(p, oldPath) ? replacePathPrefix(p, oldPath, newResolved) : p
+          ),
+        };
+      });
+
+      await get().loadDir(oldParent).catch(() => {});
+      if (oldParent !== newParent) {
+        await get().loadDir(newParent).catch(() => {});
+      }
+      return newResolved;
+    } catch (err) {
+      set({ errorToast: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   },
 
   duplicatePath: async (srcPath: string) => {
-    await rpc.request('fs', 'duplicatePath', { path: srcPath });
-    await get().loadDir(dirName(srcPath));
+    try {
+      const res = await rpc.request<{ path: string }>('fs', 'duplicatePath', { path: srcPath });
+      await get().loadDir(dirName(srcPath));
+      return res.path;
+    } catch (err) {
+      set({ errorToast: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   },
 
   copyPath: async (srcPath: string, targetDir: string) => {
-    await rpc.request('fs', 'copyPath', { srcPath, targetDir });
-    await get().loadDir(targetDir);
+    if (isPathEqualOrInside(targetDir, srcPath)) {
+      const msg = 'Cannot copy a folder into itself';
+      set({ errorToast: msg });
+      throw new Error(msg);
+    }
+    try {
+      const res = await rpc.request<{ path: string }>('fs', 'copyPath', { srcPath, targetDir });
+      await get().loadDir(targetDir);
+      return res.path;
+    } catch (err) {
+      set({ errorToast: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   },
 
   deletePath: async (targetPath: string, permanent = false) => {
-    if (!permanent && window.blazeDesktop?.trashPath) {
-      await window.blazeDesktop.trashPath(targetPath);
-    } else {
-      await rpc.request('fs', 'deletePath', { path: targetPath });
-    }
-    await get().loadDir(dirName(targetPath));
-    if (get().tabs.some((t) => t.path === targetPath)) {
-      get().closeTab(targetPath);
+    try {
+      if (!permanent && window.blazeDesktop?.trashPath) {
+        await window.blazeDesktop.trashPath(targetPath);
+      } else {
+        await rpc.request('fs', 'deletePath', { path: targetPath });
+      }
+      const parent = dirName(targetPath);
+      await get().loadDir(parent).catch(() => {});
+
+      const tabsToClose = get()
+        .tabs.filter((t) => isPathEqualOrInside(t.path, targetPath))
+        .map((t) => t.path);
+      for (const tabPath of tabsToClose) {
+        get().closeTab(tabPath);
+      }
+
+      set((s) => {
+        const nextExpanded: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(s.expandedDirs)) {
+          if (!isPathEqualOrInside(k, targetPath)) nextExpanded[k] = v;
+        }
+        const nextCache: Record<string, DirEntry[]> = {};
+        for (const [k, v] of Object.entries(s.dirCache)) {
+          if (!isPathEqualOrInside(k, targetPath)) nextCache[k] = v;
+        }
+        return { expandedDirs: nextExpanded, dirCache: nextCache };
+      });
+    } catch (err) {
+      set({ errorToast: err instanceof Error ? err.message : String(err) });
+      throw err;
     }
   },
 

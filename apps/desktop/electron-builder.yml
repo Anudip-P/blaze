@@ -1,6 +1,7 @@
 appId: dev.blaze.editor
 productName: Blaze
 executableName: Blaze
+afterPack: ./scripts/after-pack.cjs
 directories:
   output: release
 files:
@@ -43,8 +44,11 @@ win:
     - portable
     - zip
   icon: build/icon.ico
+  signAndEditExecutable: false
+  requestedExecutionLevel: asInvoker
 nsis:
   oneClick: false
+  perMachine: false
   allowToChangeInstallationDirectory: true
 mac:
   target:

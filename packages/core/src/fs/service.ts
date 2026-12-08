@@ -159,6 +159,25 @@ export async function createDir(dirPath: string): Promise<{ path: string }> {
 export async function renamePath(oldPath: string, newPath: string): Promise<{ path: string }> {
   const src = path.resolve(oldPath);
   const dst = path.resolve(newPath);
+  if (src === dst) return { path: dst };
+
+  const srcStat = await fs.lstat(src);
+  if (srcStat.isDirectory()) {
+    const rel = path.relative(src, dst);
+    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+      throw new Error('Cannot move a folder into itself');
+    }
+  }
+
+  try {
+    const dstStat = await fs.lstat(dst);
+    if (dstStat.ino !== srcStat.ino || dstStat.dev !== srcStat.dev) {
+      throw new Error(`Destination already exists: ${path.basename(dst)}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+
   await fs.mkdir(path.dirname(dst), { recursive: true });
   await fs.rename(src, dst);
   return { path: dst };
@@ -172,7 +191,15 @@ export async function duplicatePath(srcPath: string): Promise<{ path: string }> 
 export async function copyPath(srcPath: string, targetDir: string): Promise<{ path: string }> {
   const resolved = path.resolve(srcPath);
   const dstDir = path.resolve(targetDir);
-  const ext = path.extname(resolved);
+  const st = await fs.lstat(resolved);
+  if (st.isDirectory()) {
+    const rel = path.relative(resolved, dstDir);
+    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+      throw new Error('Cannot copy a folder into itself');
+    }
+  }
+
+  const ext = st.isDirectory() ? '' : path.extname(resolved);
   const base = path.basename(resolved, ext);
 
   let candidate = path.join(dstDir, `${base}${ext}`);

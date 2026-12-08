@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -15,15 +15,21 @@ import {
 } from 'lucide-react';
 import { useWorkbench, type DirEntry } from '../state/workbench';
 import { baseName, dirName, joinPath } from '../lib/languages';
+import {
+  computeNextSelectionAfterDelete,
+  computeRangeSelection,
+  getRenameSelectionEnd,
+  isPathEqualOrInside,
+  pruneNestedPaths,
+  toRelativePath,
+} from '../lib/explorerUtils';
 import { FileIcon } from './FileIcon';
 
-interface FlatNode {
-  entry: DirEntry;
-  depth: number;
-}
+const BLAZE_DRAG_MIME = 'application/x-blaze-paths';
 
 export function Explorer() {
   const {
+    platform,
     workspacePath,
     dirCache,
     expandedDirs,
@@ -31,7 +37,7 @@ export function Explorer() {
     toggleDir,
     collapseAllDirs,
     openFile,
-    loadDir,
+    refreshWorkspaceDirs,
     createFile,
     createDir,
     renamePath,
@@ -40,9 +46,22 @@ export function Explorer() {
     deletePath,
   } = useWorkbench();
 
+  const isMac = platform === 'darwin';
   const parentRef = useRef<HTMLDivElement>(null);
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [clipboard, setClipboard] = useState<{ path: string; op: 'copy' | 'cut' } | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  const inlineInputRef = useRef<HTMLInputElement>(null);
+  const submittingInlineRef = useRef(false);
+  const typeAheadRef = useRef<{ query: string; timer: ReturnType<typeof setTimeout> | null }>({
+    query: '',
+    timer: null,
+  });
+
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
+  const [focusedPath, setFocusedPath] = useState<string | null>(null);
+  const [anchorPath, setAnchorPath] = useState<string | null>(null);
+  const [explorerFocused, setExplorerFocused] = useState(false);
+  const [clipboard, setClipboard] = useState<{ paths: string[]; op: 'copy' | 'cut' } | null>(null);
+  const [dragOverPath, setDragOverPath] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -52,6 +71,7 @@ export function Explorer() {
     mode: 'newFile' | 'newDir' | 'rename';
     targetDir: string;
     oldPath?: string;
+    isDir?: boolean;
     value: string;
   } | null>(null);
 
@@ -99,6 +119,18 @@ export function Explorer() {
     [treeRows]
   );
 
+  const orderedPaths = useMemo(() => flatNodes.map((n) => n.entry.path), [flatNodes]);
+  const entryByPath = useMemo(() => {
+    const map = new Map<string, DirEntry>();
+    for (const n of flatNodes) map.set(n.entry.path, n.entry);
+    return map;
+  }, [flatNodes]);
+
+  const cutSet = useMemo(
+    () => (clipboard?.op === 'cut' ? new Set(clipboard.paths) : null),
+    [clipboard]
+  );
+
   const virtualizer = useVirtualizer({
     count: treeRows.length,
     getScrollElement: () => parentRef.current,
@@ -106,122 +138,627 @@ export function Explorer() {
     overscan: 12,
   });
 
+  // Reset local selection/clipboard when workspace changes
+  useEffect(() => {
+    setSelectedPaths(new Set());
+    setFocusedPath(null);
+    setAnchorPath(null);
+    setClipboard(null);
+    setInlineAction(null);
+    setContextMenu(null);
+    setDragOverPath(null);
+  }, [workspacePath]);
+
+  // Prune invisible/deleted entries from selection so hidden items are never acted upon accidentally
+  useEffect(() => {
+    setSelectedPaths((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const p of prev) {
+        if (entryByPath.has(p)) next.add(p);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setFocusedPath((prev) => (prev && !entryByPath.has(prev) ? null : prev));
+    setAnchorPath((prev) => (prev && !entryByPath.has(prev) ? null : prev));
+  }, [entryByPath]);
+
+  // Dismiss context menu on outside click, Escape, scroll, or window blur
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (contextMenuRef.current?.contains(e.target as Node)) return;
+      setContextMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setContextMenu(null);
+        parentRef.current?.focus({ preventScroll: true });
+      }
+    };
+    const onBlur = () => setContextMenu(null);
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [contextMenu]);
+
+  // Focus and select filename stem when entering inline rename or create
+  useEffect(() => {
+    if (!inlineAction) return;
+    const raf = requestAnimationFrame(() => {
+      const input = inlineInputRef.current;
+      if (!input) return;
+      input.focus();
+      if (inlineAction.mode === 'rename') {
+        const end = getRenameSelectionEnd(inlineAction.value, Boolean(inlineAction.isDir));
+        input.setSelectionRange(0, end);
+      } else {
+        input.select();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+    // Only run when starting a new inline action, not on every keystroke
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inlineAction?.mode, inlineAction?.oldPath, inlineAction?.targetDir]);
+
+  // Cleanup type-ahead timer on unmount
+  useEffect(() => {
+    return () => {
+      if (typeAheadRef.current.timer) clearTimeout(typeAheadRef.current.timer);
+    };
+  }, []);
+
+  const focusTree = () => {
+    parentRef.current?.focus({ preventScroll: true });
+  };
+
+  const selectSingle = (targetPath: string) => {
+    setSelectedPaths(new Set([targetPath]));
+    setFocusedPath(targetPath);
+    setAnchorPath(targetPath);
+  };
+
+  const selectMany = (paths: string[], primary?: string) => {
+    const valid = paths.filter(Boolean);
+    if (valid.length === 0) return;
+    setSelectedPaths(new Set(valid));
+    setFocusedPath(primary ?? valid[valid.length - 1] ?? null);
+    setAnchorPath(valid[0] ?? null);
+  };
+
+  const clearSelection = () => {
+    setSelectedPaths(new Set());
+    setFocusedPath(null);
+    setAnchorPath(null);
+  };
+
+  const visibleSelectedPaths = useMemo(
+    () => orderedPaths.filter((p) => selectedPaths.has(p)),
+    [orderedPaths, selectedPaths]
+  );
+
+  const effectiveTargetPaths = useMemo(() => {
+    if (visibleSelectedPaths.length > 0) return pruneNestedPaths(visibleSelectedPaths);
+    if (focusedPath && entryByPath.has(focusedPath)) return [focusedPath];
+    return [];
+  }, [visibleSelectedPaths, focusedPath, entryByPath]);
+
+  const getTargetDir = (overrideEntry?: DirEntry | null): string => {
+    if (overrideEntry !== undefined) {
+      if (!overrideEntry) return workspacePath;
+      return overrideEntry.isDir ? overrideEntry.path : dirName(overrideEntry.path);
+    }
+    const primary =
+      (focusedPath ? entryByPath.get(focusedPath) : null) ??
+      (visibleSelectedPaths[0] ? entryByPath.get(visibleSelectedPaths[0]) : null);
+    if (primary) return primary.isDir ? primary.path : dirName(primary.path);
+    return workspacePath;
+  };
+
+  const scrollPathIntoView = (targetPath: string) => {
+    const rowIdx = treeRows.findIndex((r) => r.kind === 'entry' && r.entry.path === targetPath);
+    if (rowIdx >= 0) virtualizer.scrollToIndex(rowIdx);
+  };
+
   const startInlineCreate = async (mode: 'newFile' | 'newDir', targetDir: string) => {
     if (!targetDir) return;
     if (targetDir !== workspacePath && !expandedDirs[targetDir]) {
       await toggleDir(targetDir);
     }
+    submittingInlineRef.current = false;
     setInlineAction({ mode, targetDir, value: '' });
   };
 
-  const getSelectedNode = () =>
-    selectedPath ? flatNodes.find((n) => n.entry.path === selectedPath)?.entry ?? null : null;
+  const startRename = (entry: DirEntry) => {
+    submittingInlineRef.current = false;
+    setInlineAction({
+      mode: 'rename',
+      targetDir: dirName(entry.path),
+      oldPath: entry.path,
+      isDir: entry.isDir,
+      value: entry.name,
+    });
+  };
 
-  const getSelectedTargetDir = () => {
-    const node = getSelectedNode();
-    if (node) return node.isDir ? node.path : dirName(node.path);
-    return workspacePath;
+  const handleCopy = (paths: string[]) => {
+    const targets = pruneNestedPaths(paths);
+    if (targets.length === 0) return;
+    setClipboard({ paths: targets, op: 'copy' });
+    void navigator.clipboard?.writeText(targets.join('\n')).catch(() => {});
+  };
+
+  const handleCut = (paths: string[]) => {
+    const targets = pruneNestedPaths(paths);
+    if (targets.length === 0) return;
+    setClipboard({ paths: targets, op: 'cut' });
+  };
+
+  const handleCopyPath = (paths: string[], relative = false) => {
+    if (paths.length === 0) return;
+    const text = paths
+      .map((p) => (relative ? toRelativePath(p, workspacePath) : p))
+      .join('\n');
+    void navigator.clipboard?.writeText(text).catch(() => {});
   };
 
   const handlePaste = async (destDir: string) => {
     if (!clipboard || !destDir) return;
+    if (destDir !== workspacePath && !expandedDirs[destDir]) {
+      await toggleDir(destDir);
+    }
+    const createdOrMoved: string[] = [];
     if (clipboard.op === 'copy') {
-      await copyPath(clipboard.path, destDir);
+      for (const src of clipboard.paths) {
+        try {
+          const copied = await copyPath(src, destDir);
+          createdOrMoved.push(copied);
+        } catch {
+          // Error toast already reported by workbench store
+        }
+      }
     } else {
-      const dest = joinPath(destDir, baseName(clipboard.path));
-      if (dest !== clipboard.path) {
-        await renamePath(clipboard.path, dest);
+      for (const src of clipboard.paths) {
+        const dest = joinPath(destDir, baseName(src));
+        if (dest === src) continue;
+        try {
+          const moved = await renamePath(src, dest);
+          createdOrMoved.push(moved);
+        } catch {
+          // Error toast already reported by workbench store
+        }
       }
       setClipboard(null);
     }
+    if (createdOrMoved.length > 0) {
+      selectMany(createdOrMoved, createdOrMoved[createdOrMoved.length - 1]);
+    }
+    focusTree();
+  };
+
+  const handleDelete = async (paths: string[], permanent: boolean) => {
+    const targets = pruneNestedPaths(paths);
+    if (targets.length === 0) return;
+    const nextSelection = computeNextSelectionAfterDelete(orderedPaths, targets, focusedPath);
+    const deleted: string[] = [];
+    for (const target of targets) {
+      try {
+        await deletePath(target, permanent);
+        deleted.push(target);
+      } catch {
+        // Error toast already reported by workbench store
+      }
+    }
+    if (deleted.length > 0) {
+      setClipboard((prev) => {
+        if (!prev) return null;
+        const remaining = prev.paths.filter(
+          (p) => !deleted.some((d) => isPathEqualOrInside(p, d))
+        );
+        return remaining.length > 0 ? { ...prev, paths: remaining } : null;
+      });
+      if (nextSelection) {
+        selectSingle(nextSelection);
+      } else {
+        clearSelection();
+      }
+    }
+    focusTree();
+  };
+
+  const handleDuplicate = async (paths: string[]) => {
+    const targets = pruneNestedPaths(paths);
+    if (targets.length === 0) return;
+    const created: string[] = [];
+    for (const target of targets) {
+      try {
+        const dup = await duplicatePath(target);
+        created.push(dup);
+      } catch {
+        // Error toast already reported by workbench store
+      }
+    }
+    if (created.length > 0) {
+      selectMany(created, created[created.length - 1]);
+    }
+    focusTree();
+  };
+
+  const handleDropPaths = async (rawPaths: string[], destDir: string) => {
+    const targets = pruneNestedPaths(rawPaths);
+    if (targets.length === 0 || !destDir) return;
+    const movedPaths: string[] = [];
+    for (const src of targets) {
+      const dest = joinPath(destDir, baseName(src));
+      if (dest === src || isPathEqualOrInside(destDir, src)) continue;
+      try {
+        const moved = await renamePath(src, dest);
+        movedPaths.push(moved);
+      } catch {
+        // Error toast already reported by workbench store
+      }
+    }
+    if (movedPaths.length > 0) {
+      if (destDir !== workspacePath && !expandedDirs[destDir]) {
+        await toggleDir(destDir);
+      }
+      selectMany(movedPaths, movedPaths[movedPaths.length - 1]);
+    }
+    focusTree();
   };
 
   const handleInlineSubmit = async () => {
-    if (!inlineAction) return;
-    const trimmed = inlineAction.value.trim();
+    if (!inlineAction || submittingInlineRef.current) return;
+    submittingInlineRef.current = true;
+    const action = inlineAction;
+    const trimmed = action.value.trim();
+    setInlineAction(null);
+
     if (!trimmed) {
-      setInlineAction(null);
+      requestAnimationFrame(() => focusTree());
       return;
     }
 
-    if (inlineAction.mode === 'newFile') {
-      if (!expandedDirs[inlineAction.targetDir]) {
-        await toggleDir(inlineAction.targetDir);
+    try {
+      if (action.mode === 'newFile') {
+        if (action.targetDir !== workspacePath && !expandedDirs[action.targetDir]) {
+          await toggleDir(action.targetDir);
+        }
+        const created = await createFile(action.targetDir, trimmed);
+        selectSingle(created);
+      } else if (action.mode === 'newDir') {
+        if (action.targetDir !== workspacePath && !expandedDirs[action.targetDir]) {
+          await toggleDir(action.targetDir);
+        }
+        const created = await createDir(action.targetDir, trimmed);
+        selectSingle(created);
+        requestAnimationFrame(() => focusTree());
+      } else if (action.mode === 'rename' && action.oldPath) {
+        const nextPath = joinPath(dirName(action.oldPath), trimmed);
+        if (nextPath !== action.oldPath) {
+          const renamed = await renamePath(action.oldPath, nextPath);
+          selectSingle(renamed);
+        }
+        requestAnimationFrame(() => focusTree());
       }
-      const created = await createFile(inlineAction.targetDir, trimmed);
-      setSelectedPath(created);
-    } else if (inlineAction.mode === 'newDir') {
-      if (!expandedDirs[inlineAction.targetDir]) {
-        await toggleDir(inlineAction.targetDir);
-      }
-      const created = await createDir(inlineAction.targetDir, trimmed);
-      setSelectedPath(created);
-    } else if (inlineAction.mode === 'rename' && inlineAction.oldPath) {
-      await renamePath(inlineAction.oldPath, joinPath(dirName(inlineAction.oldPath), trimmed));
+    } catch {
+      requestAnimationFrame(() => focusTree());
     }
+  };
+
+  const cancelInlineAction = () => {
+    if (submittingInlineRef.current) return;
     setInlineAction(null);
+    requestAnimationFrame(() => focusTree());
+  };
+
+  const navigateVertical = (nextIdx: number, extendRange: boolean) => {
+    const nextPath = orderedPaths[nextIdx];
+    if (!nextPath) return;
+    if (extendRange) {
+      const anchor = anchorPath ?? focusedPath ?? nextPath;
+      setAnchorPath(anchor);
+      setSelectedPaths(new Set(computeRangeSelection(orderedPaths, anchor, nextPath)));
+      setFocusedPath(nextPath);
+    } else {
+      selectSingle(nextPath);
+    }
+    scrollPathIntoView(nextPath);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (inlineAction) return;
     const mod = e.metaKey || e.ctrlKey;
-    const selectedEntry = getSelectedNode();
+    const key = e.key;
+    const lower = key.toLowerCase();
+    const focusedEntry = focusedPath ? entryByPath.get(focusedPath) ?? null : null;
 
-    if (e.key === 'ArrowDown') {
+    if (key === 'ArrowDown') {
       e.preventDefault();
-      if (flatNodes.length === 0) return;
-      const idx = flatNodes.findIndex((n) => n.entry.path === selectedPath);
-      const nextIdx = Math.min(flatNodes.length - 1, idx + 1);
-      setSelectedPath(flatNodes[nextIdx]!.entry.path);
-      virtualizer.scrollToIndex(nextIdx);
-    } else if (e.key === 'ArrowUp') {
+      if (orderedPaths.length === 0) return;
+      const idx = focusedPath ? orderedPaths.indexOf(focusedPath) : -1;
+      const nextIdx = idx === -1 ? 0 : Math.min(orderedPaths.length - 1, idx + 1);
+      navigateVertical(nextIdx, e.shiftKey);
+      return;
+    }
+
+    if (key === 'ArrowUp') {
       e.preventDefault();
-      if (flatNodes.length === 0) return;
-      const idx = flatNodes.findIndex((n) => n.entry.path === selectedPath);
-      const nextIdx = Math.max(0, idx <= 0 ? 0 : idx - 1);
-      setSelectedPath(flatNodes[nextIdx]!.entry.path);
-      virtualizer.scrollToIndex(nextIdx);
-    } else if (e.key === 'ArrowRight' && selectedEntry?.isDir) {
+      if (orderedPaths.length === 0) return;
+      const idx = focusedPath ? orderedPaths.indexOf(focusedPath) : -1;
+      const nextIdx = idx === -1 ? orderedPaths.length - 1 : Math.max(0, idx - 1);
+      navigateVertical(nextIdx, e.shiftKey);
+      return;
+    }
+
+    if (key === 'Home') {
       e.preventDefault();
-      if (!expandedDirs[selectedEntry.path]) void toggleDir(selectedEntry.path);
-    } else if (e.key === 'ArrowLeft' && selectedEntry) {
+      if (orderedPaths.length === 0) return;
+      navigateVertical(0, e.shiftKey);
+      return;
+    }
+
+    if (key === 'End') {
       e.preventDefault();
-      if (selectedEntry.isDir && expandedDirs[selectedEntry.path]) {
-        void toggleDir(selectedEntry.path);
+      if (orderedPaths.length === 0) return;
+      navigateVertical(orderedPaths.length - 1, e.shiftKey);
+      return;
+    }
+
+    if (key === 'ArrowRight' && focusedEntry?.isDir) {
+      e.preventDefault();
+      if (!expandedDirs[focusedEntry.path]) {
+        void toggleDir(focusedEntry.path);
       } else {
-        const parent = dirName(selectedEntry.path);
-        if (parent && parent !== workspacePath) setSelectedPath(parent);
+        const idx = orderedPaths.indexOf(focusedEntry.path);
+        const current = flatNodes[idx];
+        const child = flatNodes[idx + 1];
+        if (current && child && child.depth > current.depth) {
+          selectSingle(child.entry.path);
+          scrollPathIntoView(child.entry.path);
+        }
       }
-    } else if (e.key === 'Enter' && selectedEntry) {
+      return;
+    }
+
+    if (key === 'ArrowLeft' && focusedEntry) {
       e.preventDefault();
-      if (selectedEntry.isDir) void toggleDir(selectedEntry.path);
-      else void openFile(selectedEntry.path);
-    } else if (e.key === 'F2' && selectedEntry) {
+      if (focusedEntry.isDir && expandedDirs[focusedEntry.path]) {
+        void toggleDir(focusedEntry.path);
+      } else {
+        const parent = dirName(focusedEntry.path);
+        if (parent && parent !== workspacePath && entryByPath.has(parent)) {
+          selectSingle(parent);
+          scrollPathIntoView(parent);
+        }
+      }
+      return;
+    }
+
+    if (key === 'Enter' && focusedEntry) {
       e.preventDefault();
-      setInlineAction({
-        mode: 'rename',
-        targetDir: dirName(selectedEntry.path),
-        oldPath: selectedEntry.path,
-        value: selectedEntry.name,
-      });
-    } else if (e.key === 'Delete' && selectedEntry) {
+      if (focusedEntry.isDir) {
+        void toggleDir(focusedEntry.path);
+      } else {
+        void openFile(focusedEntry.path, undefined, { preserveFocus: false }).then(() => {
+          window.dispatchEvent(new CustomEvent('blaze:focusEditor'));
+        });
+      }
+      return;
+    }
+
+    if (key === ' ' && focusedEntry) {
       e.preventDefault();
-      void deletePath(selectedEntry.path, e.shiftKey);
-    } else if (mod && e.key.toLowerCase() === 'c' && selectedEntry) {
+      if (mod) {
+        setSelectedPaths((prev) => {
+          const next = new Set(prev);
+          if (next.has(focusedEntry.path)) next.delete(focusedEntry.path);
+          else next.add(focusedEntry.path);
+          return next;
+        });
+        setAnchorPath(focusedEntry.path);
+      } else if (focusedEntry.isDir) {
+        void toggleDir(focusedEntry.path);
+      } else {
+        void openFile(focusedEntry.path, undefined, { preserveFocus: true });
+      }
+      return;
+    }
+
+    if (key === 'F2' && focusedEntry) {
       e.preventDefault();
-      setClipboard({ path: selectedEntry.path, op: 'copy' });
-      void navigator.clipboard?.writeText(selectedEntry.path).catch(() => {});
-    } else if (mod && e.key.toLowerCase() === 'x' && selectedEntry) {
+      e.stopPropagation();
+      startRename(focusedEntry);
+      return;
+    }
+
+    const isDeleteKey = key === 'Delete' || e.code === 'Delete';
+    const isMacBackspaceDelete = isMac && e.metaKey && !e.ctrlKey && key === 'Backspace';
+    if ((isDeleteKey && !e.altKey) || (isMacBackspaceDelete && !e.altKey)) {
+      if (effectiveTargetPaths.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        // Supports Del (Trash), Shift+Del, Ctrl+Shift+Del, Cmd+Shift+Del, Cmd+Backspace, Cmd+Shift+Backspace
+        void handleDelete(effectiveTargetPaths, e.shiftKey);
+      }
+      return;
+    }
+
+    if (mod && !e.altKey && !e.shiftKey && lower === 'a') {
       e.preventDefault();
-      setClipboard({ path: selectedEntry.path, op: 'cut' });
-    } else if (mod && e.key.toLowerCase() === 'v' && clipboard) {
+      e.stopPropagation();
+      if (orderedPaths.length > 0) {
+        setSelectedPaths(new Set(orderedPaths));
+        setFocusedPath((prev) => prev ?? orderedPaths[0] ?? null);
+        setAnchorPath((prev) => prev ?? orderedPaths[0] ?? null);
+      }
+      return;
+    }
+
+    if (mod && !e.altKey && !e.shiftKey && lower === 'c') {
+      if (effectiveTargetPaths.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCopy(effectiveTargetPaths);
+      }
+      return;
+    }
+
+    if (
+      ((e.altKey && e.shiftKey && !mod) || (mod && e.altKey && !e.shiftKey)) &&
+      lower === 'c'
+    ) {
+      if (effectiveTargetPaths.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCopyPath(effectiveTargetPaths, false);
+      }
+      return;
+    }
+
+    if (mod && e.altKey && e.shiftKey && lower === 'c') {
+      if (effectiveTargetPaths.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCopyPath(effectiveTargetPaths, true);
+      }
+      return;
+    }
+
+    if (mod && !e.altKey && !e.shiftKey && lower === 'x') {
+      if (effectiveTargetPaths.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCut(effectiveTargetPaths);
+      }
+      return;
+    }
+
+    if (mod && !e.altKey && !e.shiftKey && lower === 'v') {
+      if (clipboard) {
+        e.preventDefault();
+        e.stopPropagation();
+        void handlePaste(getTargetDir());
+      }
+      return;
+    }
+
+    if (mod && !e.altKey && !e.shiftKey && lower === 'd') {
+      if (effectiveTargetPaths.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleDuplicate(effectiveTargetPaths);
+      }
+      return;
+    }
+
+    if (key === 'Escape') {
       e.preventDefault();
-      void handlePaste(getSelectedTargetDir());
-    } else if (mod && e.key.toLowerCase() === 'd' && selectedEntry) {
-      e.preventDefault();
-      void duplicatePath(selectedEntry.path);
+      if (contextMenu) {
+        setContextMenu(null);
+      } else if (clipboard?.op === 'cut') {
+        setClipboard(null);
+      } else if (selectedPaths.size > 1 && focusedPath && entryByPath.has(focusedPath)) {
+        selectSingle(focusedPath);
+      } else if (selectedPaths.size > 0) {
+        clearSelection();
+      }
+      return;
+    }
+
+    // Type-ahead quick jump to matching file/folder name
+    if (!mod && !e.altKey && key.length === 1 && !/\s/.test(key) && flatNodes.length > 0) {
+      const ta = typeAheadRef.current;
+      if (ta.timer) clearTimeout(ta.timer);
+      const nextQuery = ta.query + lower;
+      ta.query = nextQuery;
+      ta.timer = setTimeout(() => {
+        ta.query = '';
+        ta.timer = null;
+      }, 650);
+
+      const currentIdx = focusedPath ? orderedPaths.indexOf(focusedPath) : -1;
+      const startIdx = nextQuery.length === 1 ? (currentIdx + 1) % flatNodes.length : Math.max(0, currentIdx);
+      for (let offset = 0; offset < flatNodes.length; offset++) {
+        const idx = (startIdx + offset) % flatNodes.length;
+        const node = flatNodes[idx]!;
+        if (node.entry.name.toLowerCase().startsWith(nextQuery)) {
+          selectSingle(node.entry.path);
+          scrollPathIntoView(node.entry.path);
+          break;
+        }
+      }
     }
   };
+
+  // Native clipboard event fallbacks (ensures macOS Edit menu Copy/Cut/Paste also work)
+  const handleNativeCopy = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (inlineAction || (e.target as HTMLElement)?.tagName === 'INPUT') return;
+    if (effectiveTargetPaths.length === 0) return;
+    e.preventDefault();
+    handleCopy(effectiveTargetPaths);
+  };
+
+  const handleNativeCut = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (inlineAction || (e.target as HTMLElement)?.tagName === 'INPUT') return;
+    if (effectiveTargetPaths.length === 0) return;
+    e.preventDefault();
+    handleCut(effectiveTargetPaths);
+  };
+
+  const handleNativePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (inlineAction || (e.target as HTMLElement)?.tagName === 'INPUT') return;
+    if (!clipboard) return;
+    e.preventDefault();
+    void handlePaste(getTargetDir());
+  };
+
+  const readDragPaths = (dt: DataTransfer): string[] => {
+    const rawJson = dt.getData(BLAZE_DRAG_MIME);
+    if (rawJson) {
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (Array.isArray(parsed)) return parsed.filter((p): p is string => typeof p === 'string');
+      } catch {
+        // Fallback below
+      }
+    }
+    const plain = dt.getData('text/plain');
+    return plain ? [plain] : [];
+  };
+
+  const contextTargets = useMemo(() => {
+    if (!contextMenu?.entry) return [];
+    if (selectedPaths.has(contextMenu.entry.path) && effectiveTargetPaths.length > 0) {
+      return effectiveTargetPaths;
+    }
+    return [contextMenu.entry.path];
+  }, [contextMenu, selectedPaths, effectiveTargetPaths]);
+
+  const menuCountSuffix = contextTargets.length > 1 ? ` (${contextTargets.length})` : '';
+  const shortcutLabels = {
+    copy: isMac ? '⌘C' : 'Ctrl+C',
+    cut: isMac ? '⌘X' : 'Ctrl+X',
+    paste: isMac ? '⌘V' : 'Ctrl+V',
+    duplicate: isMac ? '⌘D' : 'Ctrl+D',
+    rename: 'F2',
+    trash: isMac ? '⌘⌫' : 'Del',
+    deletePerm: isMac ? '⇧⌘⌫' : 'Ctrl+Shift+Del',
+  };
+
+  const clampedMenuPos = contextMenu
+    ? {
+        left: Math.max(8, Math.min(contextMenu.x, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 230)),
+        top: Math.max(8, Math.min(contextMenu.y, (typeof window !== 'undefined' ? window.innerHeight : 800) - 360)),
+      }
+    : null;
 
   return (
     <div
@@ -231,7 +768,6 @@ export function Explorer() {
         flexDirection: 'column',
         position: 'relative',
       }}
-      onClick={() => setContextMenu(null)}
     >
       <div
         style={{
@@ -248,12 +784,31 @@ export function Explorer() {
           borderBottom: '1px solid var(--blaze-border)',
         }}
       >
-        <span>Explorer</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          <span>Explorer</span>
+          {visibleSelectedPaths.length > 1 && (
+            <span
+              style={{
+                fontSize: 10,
+                fontWeight: 600,
+                textTransform: 'none',
+                letterSpacing: '0',
+                padding: '1px 6px',
+                borderRadius: 9999,
+                background: 'color-mix(in srgb, var(--blaze-accent) 18%, transparent)',
+                color: 'var(--blaze-accent)',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {visibleSelectedPaths.length} selected
+            </span>
+          )}
+        </div>
         <div style={{ display: 'flex', gap: 4 }}>
           <button
             type="button"
             title="New File"
-            onClick={() => workspacePath && void startInlineCreate('newFile', getSelectedTargetDir())}
+            onClick={() => workspacePath && void startInlineCreate('newFile', getTargetDir())}
             style={iconBtnStyle}
           >
             <FilePlus size={14} />
@@ -261,7 +816,7 @@ export function Explorer() {
           <button
             type="button"
             title="New Folder"
-            onClick={() => workspacePath && void startInlineCreate('newDir', getSelectedTargetDir())}
+            onClick={() => workspacePath && void startInlineCreate('newDir', getTargetDir())}
             style={iconBtnStyle}
           >
             <FolderPlus size={14} />
@@ -269,7 +824,7 @@ export function Explorer() {
           <button
             type="button"
             title="Refresh"
-            onClick={() => workspacePath && void loadDir(workspacePath)}
+            onClick={() => workspacePath && void refreshWorkspaceDirs()}
             style={iconBtnStyle}
           >
             <RefreshCw size={13} />
@@ -288,16 +843,74 @@ export function Explorer() {
       <div
         ref={parentRef}
         tabIndex={0}
+        role="tree"
+        aria-label="File Explorer"
+        aria-multiselectable="true"
+        onFocus={() => setExplorerFocused(true)}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setExplorerFocused(false);
+          }
+        }}
         onKeyDown={handleKeyDown}
-        style={{ flex: 1, overflow: 'auto', position: 'relative', outline: 'none' }}
+        onCopy={handleNativeCopy}
+        onCut={handleNativeCut}
+        onPaste={handleNativePaste}
+        onClick={(e) => {
+          if (e.target === e.currentTarget || (e.target as HTMLElement).dataset.explorerRoot === 'true') {
+            clearSelection();
+          }
+          setContextMenu(null);
+          focusTree();
+        }}
+        onDragOver={(e) => {
+          if (!workspacePath) return;
+          if (
+            e.dataTransfer.types.includes(BLAZE_DRAG_MIME) ||
+            e.dataTransfer.types.includes('text/plain')
+          ) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            if (dragOverPath !== workspacePath) setDragOverPath(workspacePath);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragOverPath(null);
+          }
+        }}
+        onDrop={(e) => {
+          if (!workspacePath) return;
+          e.preventDefault();
+          setDragOverPath(null);
+          const dropped = readDragPaths(e.dataTransfer);
+          if (dropped.length > 0) {
+            void handleDropPaths(dropped, workspacePath);
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
+          focusTree();
           setContextMenu({ x: e.clientX, y: e.clientY, entry: null });
+        }}
+        style={{
+          flex: 1,
+          overflow: 'auto',
+          position: 'relative',
+          outline: 'none',
+          userSelect: 'none',
+          WebkitUserSelect: 'none',
+          boxShadow:
+            dragOverPath === workspacePath
+              ? 'inset 0 0 0 1px var(--blaze-accent)'
+              : 'none',
         }}
       >
         <div
+          data-explorer-root="true"
           style={{
-            height: `${virtualizer.getTotalSize()}px`,
+            height: `${Math.max(virtualizer.getTotalSize(), 1)}px`,
+            minHeight: '100%',
             width: '100%',
             position: 'relative',
           }}
@@ -326,15 +939,22 @@ export function Explorer() {
                 >
                   <span style={{ width: 14 }} />
                   <input
-                    autoFocus
+                    ref={inlineInputRef}
                     value={inlineAction?.value ?? ''}
                     placeholder={inlineAction?.mode === 'newFile' ? 'New file name...' : 'New folder name...'}
+                    onClick={(e) => e.stopPropagation()}
                     onChange={(e) => inlineAction && setInlineAction({ ...inlineAction, value: e.target.value })}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') void handleInlineSubmit();
-                      if (e.key === 'Escape') setInlineAction(null);
+                      e.stopPropagation();
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleInlineSubmit();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        cancelInlineAction();
+                      }
                     }}
-                    onBlur={() => setInlineAction(null)}
+                    onBlur={() => cancelInlineAction()}
                     style={{
                       flex: 1,
                       minWidth: 0,
@@ -353,41 +973,136 @@ export function Explorer() {
 
             const { entry, depth } = row;
             const isExpanded = !!expandedDirs[entry.path];
-            const isActive = activeTabPath === entry.path || selectedPath === entry.path;
-            const isCut = clipboard?.op === 'cut' && clipboard.path === entry.path;
+            const isSelected = selectedPaths.has(entry.path);
+            const isFocusedRow = focusedPath === entry.path;
+            const isOpenTab = activeTabPath === entry.path;
+            const isCut = Boolean(cutSet?.has(entry.path));
+            const isDropTarget = entry.isDir && dragOverPath === entry.path;
             const isRenaming = inlineAction?.mode === 'rename' && inlineAction.oldPath === entry.path;
+
+            const rowBackground = isDropTarget
+              ? 'color-mix(in srgb, var(--blaze-accent) 22%, transparent)'
+              : isSelected
+              ? explorerFocused
+                ? 'color-mix(in srgb, var(--blaze-accent) 18%, var(--blaze-selection))'
+                : 'var(--blaze-selection)'
+              : isOpenTab
+              ? 'color-mix(in srgb, var(--blaze-hover) 70%, transparent)'
+              : 'transparent';
+
+            const rowShadow = isDropTarget
+              ? 'inset 0 0 0 1px var(--blaze-accent)'
+              : isFocusedRow && explorerFocused
+              ? 'inset 0 0 0 1px color-mix(in srgb, var(--blaze-accent) 55%, transparent)'
+              : isOpenTab && !isSelected
+              ? 'inset 2px 0 0 0 var(--blaze-accent)'
+              : 'none';
 
             return (
               <div
                 key={entry.path}
+                role="treeitem"
+                aria-selected={isSelected}
+                aria-expanded={entry.isDir ? isExpanded : undefined}
+                data-selected={isSelected ? 'true' : 'false'}
+                data-drop-target={isDropTarget ? 'true' : 'false'}
+                className="blaze-explorer-row"
                 draggable={!isRenaming}
+                onMouseDown={(e) => {
+                  if (e.shiftKey) e.preventDefault();
+                }}
                 onDragStart={(e) => {
-                  e.dataTransfer.setData('text/plain', entry.path);
+                  const dragTargets = selectedPaths.has(entry.path)
+                    ? effectiveTargetPaths
+                    : [entry.path];
+                  if (!selectedPaths.has(entry.path)) {
+                    selectSingle(entry.path);
+                  }
+                  e.dataTransfer.setData(BLAZE_DRAG_MIME, JSON.stringify(dragTargets));
+                  if (!entry.isDir) {
+                    e.dataTransfer.setData('text/plain', entry.path);
+                  }
+                  e.dataTransfer.effectAllowed = 'copyMove';
                 }}
                 onDragOver={(e) => {
-                  if (entry.isDir) e.preventDefault();
+                  if (!entry.isDir) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverPath !== entry.path) setDragOverPath(entry.path);
+                }}
+                onDragLeave={(e) => {
+                  if (!entry.isDir) return;
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOverPath((prev) => (prev === entry.path ? null : prev));
+                  }
                 }}
                 onDrop={(e) => {
                   if (!entry.isDir) return;
                   e.preventDefault();
-                  const srcPath = e.dataTransfer.getData('text/plain');
-                  if (srcPath && srcPath !== entry.path) {
-                    void renamePath(srcPath, joinPath(entry.path, baseName(srcPath)));
+                  e.stopPropagation();
+                  setDragOverPath(null);
+                  const dropped = readDragPaths(e.dataTransfer);
+                  if (dropped.length > 0) {
+                    void handleDropPaths(dropped, entry.path);
                   }
                 }}
-                onClick={() => {
-                  setSelectedPath(entry.path);
-                  parentRef.current?.focus();
-                  if (!isRenaming) {
-                    if (entry.isDir) void toggleDir(entry.path);
-                    else void openFile(entry.path);
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setContextMenu(null);
+                  focusTree();
+                  if (isRenaming) return;
+
+                  const mod = e.metaKey || e.ctrlKey;
+                  if (e.shiftKey) {
+                    const anchor = anchorPath ?? focusedPath ?? entry.path;
+                    const range = computeRangeSelection(orderedPaths, anchor, entry.path);
+                    setAnchorPath(anchor);
+                    setFocusedPath(entry.path);
+                    setSelectedPaths((prev) => {
+                      const next = mod ? new Set(prev) : new Set<string>();
+                      for (const p of range) next.add(p);
+                      return next;
+                    });
+                    return;
                   }
+
+                  if (mod) {
+                    setSelectedPaths((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(entry.path)) next.delete(entry.path);
+                      else next.add(entry.path);
+                      return next;
+                    });
+                    setFocusedPath(entry.path);
+                    setAnchorPath(entry.path);
+                    return;
+                  }
+
+                  selectSingle(entry.path);
+                  if (entry.isDir) {
+                    void toggleDir(entry.path);
+                  } else {
+                    void openFile(entry.path, undefined, { preserveFocus: true });
+                  }
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  if (isRenaming || entry.isDir) return;
+                  selectSingle(entry.path);
+                  void openFile(entry.path, undefined, { preserveFocus: false }).then(() => {
+                    window.dispatchEvent(new CustomEvent('blaze:focusEditor'));
+                  });
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  setSelectedPath(entry.path);
-                  parentRef.current?.focus();
+                  if (!selectedPaths.has(entry.path)) {
+                    selectSingle(entry.path);
+                  } else {
+                    setFocusedPath(entry.path);
+                  }
+                  focusTree();
                   setContextMenu({ x: e.clientX, y: e.clientY, entry });
                 }}
                 style={{
@@ -405,9 +1120,10 @@ export function Explorer() {
                   borderRadius: 5,
                   cursor: 'pointer',
                   fontSize: 13,
-                  opacity: isCut ? 0.5 : 1,
-                  background: isActive ? 'var(--blaze-selection)' : 'transparent',
-                  color: isActive ? 'var(--blaze-text)' : 'var(--blaze-sidebar-text)',
+                  opacity: isCut ? 0.45 : 1,
+                  background: rowBackground,
+                  boxShadow: rowShadow,
+                  color: isSelected || isOpenTab ? 'var(--blaze-text)' : 'var(--blaze-sidebar-text)',
                   whiteSpace: 'nowrap',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
@@ -430,15 +1146,22 @@ export function Explorer() {
                 )}
                 {isRenaming ? (
                   <input
-                    autoFocus
+                    ref={inlineInputRef}
                     value={inlineAction.value}
                     onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
                     onChange={(e) => setInlineAction({ ...inlineAction, value: e.target.value })}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') void handleInlineSubmit();
-                      if (e.key === 'Escape') setInlineAction(null);
+                      e.stopPropagation();
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleInlineSubmit();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        cancelInlineAction();
+                      }
                     }}
-                    onBlur={() => setInlineAction(null)}
+                    onBlur={() => cancelInlineAction()}
                     style={{
                       flex: 1,
                       minWidth: 0,
@@ -460,17 +1183,18 @@ export function Explorer() {
         </div>
       </div>
 
-      {contextMenu && createPortal((
+      {contextMenu && clampedMenuPos && createPortal((
         <div
+          ref={contextMenuRef}
           className="glass-surface"
           style={{
             position: 'fixed',
-            top: contextMenu.y,
-            left: contextMenu.x,
+            top: clampedMenuPos.top,
+            left: clampedMenuPos.left,
             border: '1px solid var(--blaze-border)',
             borderRadius: 8,
             padding: 4,
-            minWidth: 195,
+            minWidth: 215,
             zIndex: 10000,
             boxShadow: '0 12px 32px rgba(0,0,0,0.35)',
           }}
@@ -479,11 +1203,7 @@ export function Explorer() {
             type="button"
             style={menuItemStyle}
             onClick={() => {
-              const targetDir = contextMenu.entry?.isDir
-                ? contextMenu.entry.path
-                : contextMenu.entry
-                ? dirName(contextMenu.entry.path)
-                : workspacePath;
+              const targetDir = getTargetDir(contextMenu.entry);
               setContextMenu(null);
               void startInlineCreate('newFile', targetDir);
             }}
@@ -494,11 +1214,7 @@ export function Explorer() {
             type="button"
             style={menuItemStyle}
             onClick={() => {
-              const targetDir = contextMenu.entry?.isDir
-                ? contextMenu.entry.path
-                : contextMenu.entry
-                ? dirName(contextMenu.entry.path)
-                : workspacePath;
+              const targetDir = getTargetDir(contextMenu.entry);
               setContextMenu(null);
               void startInlineCreate('newDir', targetDir);
             }}
@@ -510,17 +1226,13 @@ export function Explorer() {
               type="button"
               style={menuItemStyle}
               onClick={() => {
-                const targetDir = contextMenu.entry?.isDir
-                  ? contextMenu.entry.path
-                  : contextMenu.entry
-                  ? dirName(contextMenu.entry.path)
-                  : workspacePath;
-                void handlePaste(targetDir);
+                const targetDir = getTargetDir(contextMenu.entry);
                 setContextMenu(null);
+                void handlePaste(targetDir);
               }}
             >
-              <span>Paste</span>
-              <span style={shortcutHint}>Ctrl+V</span>
+              <span>Paste{clipboard.paths.length > 1 ? ` (${clipboard.paths.length})` : ''}</span>
+              <span style={shortcutHint}>{shortcutLabels.paste}</span>
             </button>
           )}
           {contextMenu.entry && (
@@ -530,96 +1242,112 @@ export function Explorer() {
                 type="button"
                 style={menuItemStyle}
                 onClick={() => {
-                  setClipboard({ path: contextMenu.entry!.path, op: 'cut' });
+                  handleCut(contextTargets);
                   setContextMenu(null);
+                  focusTree();
                 }}
               >
-                <span>Cut</span>
-                <span style={shortcutHint}>Ctrl+X</span>
+                <span>Cut{menuCountSuffix}</span>
+                <span style={shortcutHint}>{shortcutLabels.cut}</span>
               </button>
               <button
                 type="button"
                 style={menuItemStyle}
                 onClick={() => {
-                  setClipboard({ path: contextMenu.entry!.path, op: 'copy' });
+                  handleCopy(contextTargets);
                   setContextMenu(null);
+                  focusTree();
                 }}
               >
-                <span>Copy</span>
-                <span style={shortcutHint}>Ctrl+C</span>
+                <span>Copy{menuCountSuffix}</span>
+                <span style={shortcutHint}>{shortcutLabels.copy}</span>
               </button>
               <button
                 type="button"
                 style={menuItemStyle}
                 onClick={() => {
-                  void navigator.clipboard?.writeText(contextMenu.entry!.path).catch(() => {});
+                  handleCopyPath(contextTargets, false);
                   setContextMenu(null);
+                  focusTree();
                 }}
               >
-                <span>Copy Path</span>
+                <span>Copy Path{menuCountSuffix}</span>
+              </button>
+              <button
+                type="button"
+                style={menuItemStyle}
+                onClick={() => {
+                  handleCopyPath(contextTargets, true);
+                  setContextMenu(null);
+                  focusTree();
+                }}
+              >
+                <span>Copy Relative Path{menuCountSuffix}</span>
               </button>
               <div style={{ height: 1, background: 'var(--blaze-border)', margin: '3px 4px' }} />
+              {contextTargets.length === 1 && (
+                <button
+                  type="button"
+                  style={menuItemStyle}
+                  onClick={() => {
+                    const targetEntry = contextMenu.entry!;
+                    setContextMenu(null);
+                    startRename(targetEntry);
+                  }}
+                >
+                  <span>Rename</span>
+                  <span style={shortcutHint}>{shortcutLabels.rename}</span>
+                </button>
+              )}
               <button
                 type="button"
                 style={menuItemStyle}
                 onClick={() => {
-                  const e = contextMenu.entry!;
-                  setInlineAction({
-                    mode: 'rename',
-                    targetDir: dirName(e.path),
-                    oldPath: e.path,
-                    value: e.name,
-                  });
                   setContextMenu(null);
+                  void handleDuplicate(contextTargets);
                 }}
               >
-                <span>Rename</span>
-                <span style={shortcutHint}>F2</span>
+                <span>Duplicate{menuCountSuffix}</span>
+                <span style={shortcutHint}>{shortcutLabels.duplicate}</span>
               </button>
               <button
                 type="button"
                 style={menuItemStyle}
                 onClick={() => {
-                  void duplicatePath(contextMenu.entry!.path);
                   setContextMenu(null);
+                  void handleDelete(contextTargets, false);
                 }}
               >
-                <span>Duplicate</span>
-                <span style={shortcutHint}>Ctrl+D</span>
-              </button>
-              <button
-                type="button"
-                style={menuItemStyle}
-                onClick={() => {
-                  void deletePath(contextMenu.entry!.path, false);
-                  setContextMenu(null);
-                }}
-              >
-                <span>Move to Trash</span>
-                <span style={shortcutHint}>Del</span>
+                <span>Move to Trash{menuCountSuffix}</span>
+                <span style={shortcutHint}>{shortcutLabels.trash}</span>
               </button>
               <button
                 type="button"
                 style={{ ...menuItemStyle, color: '#f87171' }}
                 onClick={() => {
-                  void deletePath(contextMenu.entry!.path, true);
                   setContextMenu(null);
+                  void handleDelete(contextTargets, true);
                 }}
               >
-                <span>Delete Permanently</span>
-                <span style={shortcutHint}>Shift+Del</span>
+                <span>Delete Permanently{menuCountSuffix}</span>
+                <span style={shortcutHint}>{shortcutLabels.deletePerm}</span>
               </button>
-              <div style={{ height: 1, background: 'var(--blaze-border)', margin: '3px 4px' }} />
-              <button
-                type="button"
-                style={menuItemStyle}
-                onClick={() => {
-                  window.blazeDesktop?.revealInOS?.(contextMenu.entry!.path);
-                  setContextMenu(null);
-                }}
-              >
-                <span>Reveal in File Manager</span>
-              </button>
+              {contextTargets.length === 1 && (
+                <>
+                  <div style={{ height: 1, background: 'var(--blaze-border)', margin: '3px 4px' }} />
+                  <button
+                    type="button"
+                    style={menuItemStyle}
+                    onClick={() => {
+                      window.blazeDesktop?.revealInOS?.(contextMenu.entry!.path);
+                      setContextMenu(null);
+                      focusTree();
+                    }}
+                  >
+                    <span>Reveal in File Manager</span>
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>

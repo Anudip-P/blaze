@@ -44,7 +44,7 @@ jobs:
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG="${{ github.ref_name }}"
           elif [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
+            TAG="$(printf '%s' "${{ inputs.tag }}" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s/[[:space:]]+/-/g')"
           else
             TAG="v$(bun -e "console.log(require('./package.json').version)")"
           fi
@@ -54,6 +54,8 @@ jobs:
 
       - name: Run OS build & pack script
         shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: bash ./build.${{ matrix.target }}.sh
 
       - name: Archive Portable directory for GitHub Release

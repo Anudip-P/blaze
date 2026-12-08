@@ -41,8 +41,14 @@ describe('Platform abstractions', () => {
   test('detectShell returns a valid shell without hardcoding /bin/bash', () => {
     const winShell = detectShell('win32', { COMSPEC: 'cmd.exe', PATH: '' });
     expect(winShell.bin).toBe('cmd.exe');
-    const macShell = detectShell('darwin', { SHELL: '/bin/zsh', PATH: '' });
-    expect(macShell.bin).toBe('/bin/zsh');
+
+    const fallbackShell = detectShell('darwin', { SHELL: '/nonexistent/custom-shell', PATH: '' });
+    expect(fallbackShell.bin).toBe('/bin/sh');
+
+    if (process.platform !== 'win32') {
+      const macShell = detectShell('darwin', { SHELL: '/bin/sh', PATH: '' });
+      expect(macShell.bin).toBe('/bin/sh');
+    }
   });
 });
 
@@ -121,5 +127,56 @@ describe('Core Server RPC & Auth', () => {
     } finally {
       core.stop();
     }
+  });
+});
+
+describe('Explorer fsService copy, rename, and delete safety', () => {
+  let tmpRoot: string;
+
+  beforeAll(async () => {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'blaze-fs-ops-'));
+  });
+
+  afterAll(async () => {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  test('copies folders with dots without splitting folder name as extension', async () => {
+    const dir = path.join(tmpRoot, 'my.folder');
+    await fsService.createFile(path.join(dir, 'a.txt'), 'hello');
+
+    const first = await fsService.copyPath(dir, tmpRoot);
+    expect(path.basename(first.path)).toBe('my.folder copy');
+
+    const second = await fsService.copyPath(dir, tmpRoot);
+    expect(path.basename(second.path)).toBe('my.folder copy 2');
+  });
+
+  test('rejects copying or moving a folder into itself or a descendant', async () => {
+    const parent = path.join(tmpRoot, 'parent-dir');
+    const child = path.join(parent, 'child-dir');
+    await fsService.createDir(child);
+
+    await expect(fsService.copyPath(parent, parent)).rejects.toThrow('Cannot copy a folder into itself');
+    await expect(fsService.copyPath(parent, child)).rejects.toThrow('Cannot copy a folder into itself');
+    await expect(fsService.renamePath(parent, path.join(child, 'parent-dir'))).rejects.toThrow(
+      'Cannot move a folder into itself'
+    );
+  });
+
+  test('rejects overwriting an existing distinct destination on rename/move', async () => {
+    const a = path.join(tmpRoot, 'one.txt');
+    const b = path.join(tmpRoot, 'two.txt');
+    await fsService.createFile(a, '1');
+    await fsService.createFile(b, '2');
+
+    await expect(fsService.renamePath(a, b)).rejects.toThrow('Destination already exists');
+  });
+
+  test('deletes files and folders recursively', async () => {
+    const dir = path.join(tmpRoot, 'to-delete');
+    await fsService.createFile(path.join(dir, 'nested', 'x.ts'), 'export {};');
+    await fsService.deletePath(dir);
+    await expect(fs.access(dir)).rejects.toThrow();
   });
 });

@@ -237,3 +237,7 @@ samp {
   border-radius: 2px;
   cursor: pointer !important;
 }
+
+.blaze-explorer-row:hover:not([data-selected="true"]):not([data-drop-target="true"]) {
+  background: var(--blaze-hover) !important;
+}
